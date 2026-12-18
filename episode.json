@@ -1,0 +1,93 @@
+{
+  "fps": 12,
+  "shots": [
+    {
+      "id": "intro",
+      "title": "THE FARM ROAST BATTLE",
+      "speaker": "NARRATOR",
+      "line": "Welcome to the farm's first-ever roast battle!",
+      "voice": "en-US-AriaNeural",
+      "rate": "+3%",
+      "pitch": "-1Hz",
+      "lead_frames": 7,
+      "tail_frames": 8
+    },
+    {
+      "id": "chicken_attack",
+      "title": "CHICKEN STRIKES FIRST",
+      "speaker": "CHICKEN",
+      "line": "Cow, your internet is slower than your chewing!",
+      "voice": "en-US-JennyNeural",
+      "rate": "+12%",
+      "pitch": "+8Hz",
+      "lead_frames": 8,
+      "tail_frames": 12
+    },
+    {
+      "id": "cow_response",
+      "title": "COW FIRES BACK",
+      "speaker": "COW",
+      "line": "At least I don't buffer crossing the road!",
+      "voice": "en-US-GuyNeural",
+      "rate": "-2%",
+      "pitch": "-8Hz",
+      "lead_frames": 8,
+      "tail_frames": 12
+    },
+    {
+      "id": "chicken_defends",
+      "title": "CHICKEN DEFENDS",
+      "speaker": "CHICKEN",
+      "line": "I produce breakfast! What's your contribution, a traffic jam?",
+      "voice": "en-US-JennyNeural",
+      "rate": "+10%",
+      "pitch": "+8Hz",
+      "lead_frames": 7,
+      "tail_frames": 12
+    },
+    {
+      "id": "cow_confident",
+      "title": "COW GETS CONFIDENT",
+      "speaker": "COW",
+      "line": "You're so small, even your shadow needs a magnifying glass!",
+      "voice": "en-US-GuyNeural",
+      "rate": "+0%",
+      "pitch": "-8Hz",
+      "lead_frames": 8,
+      "tail_frames": 12
+    },
+    {
+      "id": "chicken_comeback",
+      "title": "CHICKEN'S COMEBACK",
+      "speaker": "CHICKEN",
+      "line": "I'm egg-stra talented! And you're so big, Google Maps must zoom out to find your feet!",
+      "voice": "en-US-JennyNeural",
+      "rate": "+10%",
+      "pitch": "+8Hz",
+      "lead_frames": 7,
+      "tail_frames": 14
+    },
+    {
+      "id": "twist",
+      "title": "UNEXPECTED TWIST",
+      "speaker": "COW",
+      "line": "Okay, that was actually good.",
+      "voice": "en-US-GuyNeural",
+      "rate": "+0%",
+      "pitch": "-6Hz",
+      "lead_frames": 8,
+      "tail_frames": 12
+    },
+    {
+      "id": "ending",
+      "title": "THE WINNER",
+      "speaker": "NARRATOR",
+      "line": "The farmer wins. Free entertainment!",
+      "voice": "en-US-AriaNeural",
+      "rate": "+3%",
+      "pitch": "-1Hz",
+      "lead_frames": 7,
+      "tail_frames": 12
+    }
+  ]
+}

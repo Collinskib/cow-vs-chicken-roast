@@ -11,7 +11,7 @@ permissions:
 jobs:
   render:
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 60
 
     steps:
       - name: Checkout repository
@@ -26,6 +26,35 @@ jobs:
             libxfixes3 libxrender1 libgl1 \
             libxkbcommon0 libsm6 libegl1 libegl-mesa0 \
             libgl1-mesa-dri libgles2
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install edge-tts
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+
+      - name: Generate edge-tts dialogue and timing
+        run: |
+          mkdir -p output/audio
+          python audio/generate_audio.py \
+            --episode episode.json \
+            --output-dir output/audio
+          test -s output/audio/dialogue.wav
+          test -s output/audio/timing.json
+          python - <<'PY'
+          import json
+          with open('output/audio/timing.json', encoding='utf-8') as handle:
+              timing = json.load(handle)
+          assert timing['frame_end'] > 300
+          assert len(timing['shots']) == 8
+          assert all(shot.get('words') for shot in timing['shots'])
+          print('timeline frames:', timing['frame_end'])
+          print('timeline duration:', timing['duration'])
+          PY
 
       - name: Download pinned Blender
         run: |
@@ -44,46 +73,69 @@ jobs:
 
       - name: Render animation frames
         run: |
+          FRAME_END=$(python - <<'PY'
+          import json
+          with open('output/audio/timing.json', encoding='utf-8') as handle:
+              print(json.load(handle)['frame_end'])
+          PY
+          )
           ./blender-4.0.2-linux-x64/blender --background \
             /tmp/cow_chicken.blend \
             --render-output /tmp/frames/frame_ \
             --render-format PNG \
             --threads 2 \
             --render-anim
-          test -s /tmp/frames/frame_0001.png
-          test -s /tmp/frames/frame_0240.png
+          printf -v FIRST_FRAME '/tmp/frames/frame_%04d.png' 1
+          printf -v LAST_FRAME '/tmp/frames/frame_%04d.png' "$FRAME_END"
+          test -s "$FIRST_FRAME"
+          test -s "$LAST_FRAME"
 
-      - name: Encode MP4
+      - name: Encode MP4 with dialogue
         run: |
           ffmpeg -y \
             -framerate 12 \
             -i /tmp/frames/frame_%04d.png \
+            -i output/audio/dialogue.wav \
+            -map 0:v:0 \
+            -map 1:a:0 \
             -vf "fps=24,format=yuv420p" \
             -c:v libx264 \
             -preset veryfast \
             -crf 23 \
+            -c:a aac \
+            -b:a 160k \
             -movflags +faststart \
-            -metadata title="Cow vs Chicken Roast Battle" \
-            output/cow-vs-chicken.mp4
+            -shortest \
+            -metadata title="Cow vs Chicken Roast Battle — Version 2" \
+            output/cow-vs-chicken-v2.mp4
 
-      - name: Verify video
+      - name: Verify video and audio
         run: |
-          test -s output/cow-vs-chicken.mp4
+          test -s output/cow-vs-chicken-v2.mp4
           ffprobe -v error \
             -show_entries format=duration,size \
             -of default=noprint_wrappers=1 \
-            output/cow-vs-chicken.mp4
+            output/cow-vs-chicken-v2.mp4
+          AUDIO_CODEC=$(ffprobe -v error \
+            -select_streams a:0 \
+            -show_entries stream=codec_name \
+            -of default=noprint_wrappers=1:nokey=1 \
+            output/cow-vs-chicken-v2.mp4)
+          test "$AUDIO_CODEC" = "aac"
+          echo "audio codec: $AUDIO_CODEC"
 
       - name: Create preview thumbnail
         run: |
-          ffmpeg -y -i output/cow-vs-chicken.mp4 -vf "select=eq(n\,0)" -frames:v 1 output/preview.png
+          ffmpeg -y -ss 20 -i output/cow-vs-chicken-v2.mp4 \
+            -frames:v 1 output/preview-v2.png
+          test -s output/preview-v2.png
 
       - name: Upload finished animation
         uses: actions/upload-artifact@v4
         with:
-          name: cow-vs-chicken-animation
+          name: cow-vs-chicken-animation-v2
           path: |
-            output/cow-vs-chicken.mp4
-            output/preview.png
+            output/cow-vs-chicken-v2.mp4
+            output/preview-v2.png
           if-no-files-found: error
           retention-days: 14

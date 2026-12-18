@@ -1,40 +1,32 @@
 """
-Cow vs Chicken Roast Battle
-Procedural 2D pencil animation for Blender 4.x.
+Cow vs Chicken Roast Battle — version 2
 
-Drawing coordinate system:
-- All artwork is authored in the WORLD XY plane.
-- X is horizontal, Y is vertical, Z is depth.
-- The orthographic camera is at (0, 0, 20), looking straight down -Z.
-- Text objects use Blender's default local XY text plane, so they face the camera.
-- Characters are built around local origin and parented to animated empties.
+Procedural 2D pencil animation for Blender 4.x with character acting,
+word-timed mouth shapes, camera-relative captions, and an edge-tts-generated
+dialogue timeline.
 
-Run:
-    blender --background --python blender/create_animation.py
-
-Output:
-    /tmp/cow_chicken.blend
-
-The script creates a 20-second, 240-frame, 12-FPS scene. It does not render;
-the GitHub Actions workflow can open the saved .blend and render it separately.
+All artwork is authored in the world XY plane. The orthographic camera is at
+positive Z looking down -Z. The script does not render; GitHub Actions renders
+the saved blend file so local compute remains unnecessary.
 """
 
 import bpy
+import json
 import math
 import random
-from mathutils import Vector
-
-# ---------------------------------------------------------------------------
-# Configuration
-# ---------------------------------------------------------------------------
+import re
+from pathlib import Path
 
 SEED = 42
 random.seed(SEED)
 
+ROOT_DIR = Path(__file__).resolve().parents[1]
+EPISODE_PATH = ROOT_DIR / "episode.json"
+TIMING_PATH = ROOT_DIR / "output" / "audio" / "timing.json"
 OUTPUT_BLEND = "/tmp/cow_chicken.blend"
 FPS = 12
 FRAME_START = 1
-FRAME_END = 240
+FRAME_END = 240  # replaced by the generated audio timeline in main()
 
 PAPER = (0.965, 0.949, 0.900, 1.0)
 INK = (0.075, 0.070, 0.064, 1.0)
@@ -43,39 +35,95 @@ LIGHT = (0.63, 0.60, 0.54, 1.0)
 PALE = (0.88, 0.85, 0.78, 1.0)
 WHITE = (0.995, 0.985, 0.95, 1.0)
 
+BASES = {}
+_POLYGON_LAYER = 0
+_MATERIAL_CACHE = {}
+
 # ---------------------------------------------------------------------------
-# General helpers
+# Timeline loading
 # ---------------------------------------------------------------------------
 
-def set_linear_interpolation(obj):
-    """Use smooth, clamped transitions where the Action API exposes F-curves."""
-    if not obj.animation_data or not obj.animation_data.action:
+def load_episode():
+    with open(EPISODE_PATH, "r", encoding="utf-8") as handle:
+        return json.load(handle)
+
+
+def estimate_words(line, duration):
+    """Fallback word timings used only when scene generation is smoke-tested
+    before the cloud audio pass has produced timing.json."""
+    tokens = line.split()
+    if not tokens:
+        return []
+    usable = max(0.2, duration - 0.15)
+    step = usable / len(tokens)
+    words = []
+    cursor = 0.06
+    for token in tokens:
+        end = min(duration, cursor + step * 0.86)
+        words.append({"text": token, "start": round(cursor, 4), "end": round(end, 4)})
+        cursor += step
+    return words
+
+
+def fallback_timeline():
+    """Approximate the edge-tts timeline for local Blender smoke tests."""
+    episode = load_episode()
+    fps = int(episode.get("fps", FPS))
+    shots = []
+    cursor = 1
+    for source in episode["shots"]:
+        shot = dict(source)
+        words = shot["line"].split()
+        estimated_duration = max(1.15, 0.34 * len(words) + 0.38)
+        speech_frames = max(1, int(math.ceil(estimated_duration * fps)))
+        lead = int(shot.get("lead_frames", 7))
+        tail = int(shot.get("tail_frames", 10))
+        length = lead + speech_frames + tail
+        shot["start_frame"] = cursor
+        shot["speech_start_frame"] = cursor + lead
+        shot["speech_end_frame"] = shot["speech_start_frame"] + speech_frames - 1
+        shot["end_frame"] = cursor + length - 1
+        shot["audio_duration"] = estimated_duration
+        shot["words"] = estimate_words(shot["line"], estimated_duration)
+        shots.append(shot)
+        cursor = shot["end_frame"] + 1
+    frame_end = cursor - 1
+    return {
+        "fps": fps,
+        "frame_end": frame_end,
+        "duration": frame_end / fps,
+        "shots": shots,
+        "fallback": True,
+    }
+
+
+def load_timeline():
+    if TIMING_PATH.exists():
+        with open(TIMING_PATH, "r", encoding="utf-8") as handle:
+            timeline = json.load(handle)
+        if int(timeline.get("fps", FPS)) == FPS and timeline.get("shots"):
+            return timeline
+    return fallback_timeline()
+
+# ---------------------------------------------------------------------------
+# Blender helpers
+# ---------------------------------------------------------------------------
+
+def set_interpolation(obj, interpolation='BEZIER'):
+    if not obj or not obj.animation_data or not obj.animation_data.action:
         return
     try:
-        fcurves = obj.animation_data.action.fcurves
-        for fc in fcurves:
+        for fc in obj.animation_data.action.fcurves:
             for key in fc.keyframe_points:
-                key.interpolation = 'BEZIER'
-                key.handle_left_type = 'AUTO_CLAMPED'
-                key.handle_right_type = 'AUTO_CLAMPED'
+                key.interpolation = interpolation
+                if interpolation == 'BEZIER':
+                    key.handle_left_type = 'AUTO_CLAMPED'
+                    key.handle_right_type = 'AUTO_CLAMPED'
     except (AttributeError, RuntimeError, TypeError):
-        # Blender's newer layered Action representation can differ by version.
-        # Default keyframe interpolation remains valid if direct F-curve access
-        # is unavailable.
         pass
 
 
-def key_value(obj, data_path, frame, value, index=None):
-    if index is None:
-        setattr(obj, data_path, value)
-        obj.keyframe_insert(data_path=data_path, frame=frame)
-    else:
-        getattr(obj, data_path)[index] = value
-        obj.keyframe_insert(data_path=data_path, index=index, frame=frame)
-
-
-def make_material(name, color, roughness=1.0):
-    """Flat, lighting-independent material for the pencil-on-paper look."""
+def make_material(name, color):
     mat = bpy.data.materials.new(name)
     mat.diffuse_color = color
     mat.use_nodes = True
@@ -89,19 +137,15 @@ def make_material(name, color, roughness=1.0):
         emission.inputs["Strength"].default_value = 1.0
         links.new(emission.outputs[0], output.inputs[0])
     except RuntimeError:
-        # Very new Blender versions may consolidate shader nodes differently.
         bsdf = nodes.new("ShaderNodeBsdfPrincipled")
         bsdf.inputs["Base Color"].default_value = color
-        bsdf.inputs["Roughness"].default_value = roughness
+        bsdf.inputs["Roughness"].default_value = 1.0
         bsdf.inputs["Metallic"].default_value = 0.0
         links.new(bsdf.outputs[0], output.inputs[0])
     return mat
 
 
-_MATERIAL_CACHE = {}
-
 def assign_material(obj, material):
-    # Stroke helpers accept either an existing Blender material or an RGBA tuple.
     if isinstance(material, (tuple, list)):
         color = tuple(float(v) for v in material)
         key = tuple(round(v, 5) for v in color)
@@ -127,29 +171,27 @@ def make_empty(name, location=(0, 0, 0), parent=None):
     return obj
 
 
-def parent_keep_local(obj, parent):
-    obj.parent = parent
-    return obj
-
-
 def stroke(name, points, material=INK, radius=0.018, parent=None,
            cyclic=False, duplicate=True, duplicate_offset=0.018,
-           duplicate_radius=0.009):
-    """Create a hand-drawn poly curve plus an offset, lighter sketch pass."""
+           duplicate_radius=0.009, variable_width=True):
+    """Create an irregular graphite polyline plus a lighter construction pass."""
     if len(points) < 2:
         return None
 
-    def create_curve(obj_name, pts, mat, bevel):
+    def create_curve(obj_name, pts, mat, bevel, width_seed=0):
         cu = bpy.data.curves.new(obj_name + "_Curve", 'CURVE')
         cu.dimensions = '3D'
         cu.resolution_u = 1
         cu.bevel_depth = bevel
         cu.bevel_resolution = 0
-        cu.resolution_u = 1
         spline = cu.splines.new('POLY')
         spline.points.add(len(pts) - 1)
-        for p, co in zip(spline.points, pts):
-            p.co = (co[0], co[1], co[2] if len(co) > 2 else 0.0, 1.0)
+        for index, (point, co) in enumerate(zip(spline.points, pts)):
+            point.co = (co[0], co[1], co[2] if len(co) > 2 else 0.0, 1.0)
+            if variable_width:
+                point.radius = 0.86 + 0.16 * math.sin(index * 1.73 + width_seed)
+            else:
+                point.radius = 1.0
         spline.use_cyclic_u = cyclic
         ob = bpy.data.objects.new(obj_name, cu)
         bpy.context.collection.objects.link(ob)
@@ -159,23 +201,20 @@ def stroke(name, points, material=INK, radius=0.018, parent=None,
         return ob
 
     pts = [(p[0], p[1], p[2] if len(p) > 2 else 0.0) for p in points]
-    main = create_curve(name, pts, material, radius)
+    main = create_curve(name, pts, material, radius, random.random() * 4.0)
 
     if duplicate:
-        # Deterministic slight displacement gives the line a graphite search-line feel.
         dx = random.uniform(-duplicate_offset, duplicate_offset)
         dy = random.uniform(-duplicate_offset, duplicate_offset)
         shifted = [(x + dx, y + dy, z - 0.006) for x, y, z in pts]
-        create_curve(name + "_ghost", shifted, LIGHT, duplicate_radius)
+        create_curve(name + "_ghost", shifted, LIGHT, duplicate_radius,
+                     random.random() * 4.0)
     return main
-
-
-_POLYGON_LAYER = 0
 
 
 def polygon(name, points, fill_material, parent=None, outline=True,
             outline_material=INK, outline_radius=0.022, hatch=False):
-    """Flat filled polygon mesh in XY, with irregular pencil outline."""
+    """Flat filled polygon mesh in XY with a rough pencil contour."""
     global _POLYGON_LAYER
     verts = [(x, y, 0.0) for x, y in points]
     faces = [tuple(range(len(verts)))]
@@ -185,10 +224,8 @@ def polygon(name, points, fill_material, parent=None, outline=True,
     mesh.update()
     obj = bpy.data.objects.new(name, mesh)
     bpy.context.collection.objects.link(obj)
-    # Tiny deterministic depth offsets prevent coplanar fills from z-fighting.
-    # Later shapes are slightly closer to the camera, matching drawing order.
     _POLYGON_LAYER += 1
-    obj.location.z = min(_POLYGON_LAYER * 0.0005, 0.025)
+    obj.location.z = min(_POLYGON_LAYER * 0.00035, 0.025)
     if parent:
         obj.parent = parent
 
@@ -202,24 +239,24 @@ def polygon(name, points, fill_material, parent=None, outline=True,
         max_x = max(p[0] for p in points)
         min_y = min(p[1] for p in points)
         max_y = max(p[1] for p in points)
-        # Short decorative diagonal marks, deliberately sparse.
-        count = max(3, int((max_x - min_x) * 4))
+        count = max(4, int((max_x - min_x) * 4.5))
         for i in range(count):
             x = min_x + (i + 0.5) * (max_x - min_x) / count
-            y = min_y + (i % 3) * 0.13
-            hatch_pts = [(x, y, 0.045), (x + 0.13, y + 0.19, 0.045)]
-            stroke(name + "_hatch_%02d" % i, hatch_pts, LIGHT,
-                   0.007, parent=parent, duplicate=False)
+            y = min_y + (i % 4) * 0.105
+            stroke(name + "_hatch_%02d" % i,
+                   [(x, y, 0.045), (x + 0.12, y + 0.18, 0.045)],
+                   LIGHT, 0.0065, parent=parent, duplicate=False)
     return obj
 
 
 def ellipse_points(cx, cy, rx, ry, count=32, wobble=0.025, phase=0.0):
     pts = []
     for i in range(count):
-        a = 2 * math.pi * i / count
-        w = 1.0 + wobble * math.sin(3 * a + phase) + wobble * 0.45 * math.sin(7 * a)
-        pts.append((cx + math.cos(a) * rx * w,
-                    cy + math.sin(a) * ry * w,
+        angle = 2.0 * math.pi * i / count
+        wobble_scale = (1.0 + wobble * math.sin(3 * angle + phase) +
+                        wobble * 0.45 * math.sin(7 * angle + phase))
+        pts.append((cx + math.cos(angle) * rx * wobble_scale,
+                    cy + math.sin(angle) * ry * wobble_scale,
                     0.0))
     return pts
 
@@ -234,103 +271,117 @@ def ellipse(name, cx, cy, rx, ry, fill, parent=None, radius=0.018,
 
 
 def add_text(name, body, location, size, material=INK, align='CENTER',
-             parent=None, extrude=0.0):
+             parent=None):
     cu = bpy.data.curves.new(name + "_Font", 'FONT')
     cu.body = body
     cu.size = size
     cu.align_x = align
     cu.align_y = 'CENTER'
-    cu.extrude = extrude
+    cu.extrude = 0.0
     cu.resolution_u = 2
-    ob = bpy.data.objects.new(name, cu)
-    bpy.context.collection.objects.link(ob)
-    ob.location = location
-    assign_material(ob, material)
+    obj = bpy.data.objects.new(name, cu)
+    bpy.context.collection.objects.link(obj)
+    obj.location = location
+    assign_material(obj, material)
     if parent:
-        ob.parent = parent
-    return ob
+        obj.parent = parent
+    return obj
+
+
+def key_scale(obj, frame, scale):
+    obj.scale = scale
+    obj.keyframe_insert(data_path="scale", frame=frame)
 
 
 def animate_scale(obj, keys):
     for frame, scale in keys:
-        obj.scale = scale
-        obj.keyframe_insert(data_path="scale", frame=frame)
-    set_linear_interpolation(obj)
+        key_scale(obj, frame, scale)
+    set_interpolation(obj)
 
 
-def animate_scale_many(objects, keys):
-    for obj in objects:
-        if obj:
-            animate_scale(obj, keys)
-
-
-def objects_named(*names):
-    return [bpy.data.objects.get(name) for name in names]
-
-
-def inverse_scale_keys(keys):
-    inverted = []
-    for frame, scale in keys:
-        if scale[0] > 0.5:
-            inverted.append((frame, (0.01, 0.01, 1)))
-        else:
-            inverted.append((frame, (1, 1, 1)))
-    return inverted
-
-
-def animate_rotation(obj, keys, axis=2):
+def animate_rotation(obj, keys):
     for frame, angle in keys:
-        obj.rotation_euler[axis] = angle
+        obj.rotation_euler[2] = angle
         obj.keyframe_insert(data_path="rotation_euler", frame=frame)
-    set_linear_interpolation(obj)
+    set_interpolation(obj)
 
 
 def animate_location(obj, keys):
-    for frame, loc in keys:
-        obj.location = loc
+    for frame, location in keys:
+        obj.location = location
         obj.keyframe_insert(data_path="location", frame=frame)
-    set_linear_interpolation(obj)
+    set_interpolation(obj)
 
 
-def visibility_keys(obj, start, end):
-    """Show an object only during an inclusive frame interval."""
-    obj.hide_render = True
-    obj.keyframe_insert(data_path="hide_render", frame=1)
-    obj.hide_render = False
-    obj.keyframe_insert(data_path="hide_render", frame=start)
-    obj.hide_render = False
-    obj.keyframe_insert(data_path="hide_render", frame=end)
+def register_base(obj):
+    BASES[obj.name] = (
+        tuple(obj.location),
+        tuple(obj.rotation_euler),
+        tuple(obj.scale),
+    )
+
+
+def register_many(*objects):
+    for obj in objects:
+        if obj:
+            register_base(obj)
+
+
+def pose_object(obj, frame, loc_offset=None, rot_z=None, scale=None):
+    """Keyframe a rig control relative to its construction-time transform."""
+    if obj.name not in BASES:
+        register_base(obj)
+    base_loc, base_rot, base_scale = BASES[obj.name]
+    if loc_offset is not None:
+        obj.location = tuple(base_loc[i] + loc_offset[i] for i in range(3))
+        obj.keyframe_insert(data_path="location", frame=frame)
+    if rot_z is not None:
+        obj.rotation_euler[2] = base_rot[2] + rot_z
+        obj.keyframe_insert(data_path="rotation_euler", frame=frame)
+    if scale is not None:
+        if isinstance(scale, (int, float)):
+            scale = (scale, scale, scale)
+        obj.scale = scale
+        obj.keyframe_insert(data_path="scale", frame=frame)
+    set_interpolation(obj)
+
+
+def hide_show_key(obj, frame, visible, amount=1.0):
+    if visible:
+        key_scale(obj, frame, (amount, amount, 1.0))
+    else:
+        key_scale(obj, frame, (0.001, 0.001, 1.0))
+
+
+def reveal_object(obj, start, end, amount=1.0):
+    """Pop a caption object in for an inclusive frame interval."""
+    hide_show_key(obj, 1, False)
+    if start > 1:
+        hide_show_key(obj, start, False)
+    hide_show_key(obj, min(start + 1, end), True, amount)
+    hide_show_key(obj, end, True, amount)
     if end < FRAME_END:
-        obj.hide_render = True
-        obj.keyframe_insert(data_path="hide_render", frame=end + 1)
-
+        hide_show_key(obj, end + 1, False)
+    set_interpolation(obj, 'BEZIER')
 
 # ---------------------------------------------------------------------------
-# Scene and background
+# Scene and paper treatment
 # ---------------------------------------------------------------------------
 
 def clear_scene():
     bpy.ops.object.select_all(action='SELECT')
     bpy.ops.object.delete(use_global=False)
-    for datablocks in (bpy.data.curves, bpy.data.meshes, bpy.data.cameras,
-                       bpy.data.materials, bpy.data.lights):
-        # Leave datablocks to Blender's orphan cleanup; avoids invalidating objects.
-        pass
 
 
 def setup_scene():
     scene = bpy.context.scene
-    # Eevee Next is the engine in Blender 4.2+; Blender 4.0/4.1
-    # still exposes the legacy Eevee engine identifier.
     try:
         scene.render.engine = 'BLENDER_EEVEE_NEXT'
     except (TypeError, ValueError):
         scene.render.engine = 'BLENDER_EEVEE'
-
-    # Property names are stable across the relevant Eevee versions, but
-    # guard access so minor API changes do not prevent scene generation.
     if hasattr(scene, "eevee") and hasattr(scene.eevee, "taa_render_samples"):
         scene.eevee.taa_render_samples = 16
+
     scene.render.resolution_x = 1280
     scene.render.resolution_y = 720
     scene.render.resolution_percentage = 100
@@ -345,70 +396,66 @@ def setup_scene():
     scene.render.threads_mode = 'FIXED'
     scene.render.threads = 2
     scene.render.use_file_extension = True
-    scene.render.image_settings.color_mode = 'RGB'
-    scene.render.resolution_percentage = 100
     scene.render.use_overwrite = True
+    scene.render.use_compositing = False
+    scene.render.use_sequencer = False
 
-    # Workbench-like flat look via Eevee and emission materials.
     scene.view_settings.view_transform = 'Standard'
     scene.view_settings.look = 'Medium High Contrast'
     scene.view_settings.exposure = 0.0
     scene.view_settings.gamma = 1.0
     scene.world.color = (0.8, 0.8, 0.8)
 
-    paper_mat = make_material("Warm Paper", PAPER)
-    ink_mat = make_material("Graphite", INK)
-    mid_mat = make_material("Soft Graphite", MID)
-    light_mat = make_material("Construction Pencil", LIGHT)
-    pale_mat = make_material("Pale Fill", PALE)
-    white_mat = make_material("Chalk White", WHITE)
+    mats = {
+        "paper": make_material("Warm Paper", PAPER),
+        "ink": make_material("Graphite", INK),
+        "mid": make_material("Soft Graphite", MID),
+        "light": make_material("Construction Pencil", LIGHT),
+        "pale": make_material("Pale Fill", PALE),
+        "white": make_material("Chalk White", WHITE),
+    }
 
-    # Emission makes flat colors stable and lighting-independent.
-    for mat, color in ((paper_mat, PAPER), (ink_mat, INK), (mid_mat, MID),
-                       (light_mat, LIGHT), (pale_mat, PALE), (white_mat, WHITE)):
-        bsdf = mat.node_tree.nodes.get("Principled BSDF")
-        if bsdf:
-            bsdf.inputs["Base Color"].default_value = color
-            bsdf.inputs["Roughness"].default_value = 1.0
-            bsdf.inputs["Metallic"].default_value = 0.0
-
-    # Large XY paper plane behind all artwork.
     polygon("Paper_Backdrop",
             [(-30, -20), (30, -20), (30, 20), (-30, 20)],
-            paper_mat, outline=False)
+            mats["paper"], outline=False)
 
-    # Subtle paper grain: fixed sparse flecks, not per-frame noise.
-    for i in range(170):
-        x = random.uniform(-8.0, 8.0)
-        y = random.uniform(-4.5, 4.5)
-        r = random.uniform(0.003, 0.010)
-        fleck = ellipse_points(x, y, r, r * 0.7, count=7, wobble=0.1)
-        stroke("Paper_Grain_%03d" % i, fleck, LIGHT, 0.0025,
-               duplicate=False, cyclic=True)
+    # Deterministic paper flecks and fibers; fixed in space, never animated.
+    for i in range(210):
+        x = random.uniform(-8.2, 8.2)
+        y = random.uniform(-4.7, 4.7)
+        if i % 5 == 0:
+            length = random.uniform(0.025, 0.070)
+            angle = random.uniform(0, math.pi)
+            pts = [(x, y, -0.01),
+                   (x + math.cos(angle) * length,
+                    y + math.sin(angle) * length, -0.01)]
+            stroke("Paper_Fiber_%03d" % i, pts, LIGHT, 0.0022, duplicate=False)
+        else:
+            radius = random.uniform(0.0025, 0.008)
+            fleck = ellipse_points(x, y, radius, radius * 0.65,
+                                   count=7, wobble=0.1)
+            stroke("Paper_Grain_%03d" % i, fleck, LIGHT, 0.0021,
+                   duplicate=False, cyclic=True)
 
-    # Ground line and little grass marks.
-    stroke("Ground_Line", [(-6.1, -1.78, 0.02), (6.1, -1.78, 0.02)],
+    stroke("Ground_Line", [(-6.15, -1.78, 0.02), (6.15, -1.78, 0.02)],
            MID, 0.018, duplicate=True)
-    for i in range(24):
-        x = -5.8 + i * 0.5
+    for i in range(26):
+        x = -5.95 + i * 0.47
         y = -1.82 + random.uniform(-0.025, 0.025)
         stroke("Grass_%02d" % i,
                [(x, y, 0.025), (x + 0.07, y + 0.12, 0.025)],
-               LIGHT, 0.008, duplicate=False)
+               LIGHT, 0.0075, duplicate=False)
 
-    # Orthographic camera looks straight down onto XY drawing plane.
     cam_data = bpy.data.cameras.new("Sketch_Camera")
     cam = bpy.data.objects.new("Sketch_Camera", cam_data)
     bpy.context.collection.objects.link(cam)
     cam.location = (0.0, 0.0, 20.0)
-    cam.rotation_euler = (0.0, 0.0, 0.0)  # Camera local -Z points down; local Y is screen-up.
+    cam.rotation_euler = (0.0, 0.0, 0.0)
     cam.data.type = 'ORTHO'
     cam.data.ortho_scale = 12.0
     cam.data.lens = 50
     scene.camera = cam
 
-    # No lights required for emission-like flat presentation, but add a gentle area
-    # light so any future non-emission material additions remain visible.
     light_data = bpy.data.lights.new("Soft_Fill", type='AREA')
     light_data.energy = 250
     light_data.size = 12
@@ -416,426 +463,1008 @@ def setup_scene():
     bpy.context.collection.objects.link(light_obj)
     light_obj.location = (0, 0, 10)
 
-    return scene, cam, {
-        "paper": paper_mat, "ink": ink_mat, "mid": mid_mat,
-        "light": light_mat, "pale": pale_mat, "white": white_mat
-    }
-
+    return scene, cam, mats
 
 # ---------------------------------------------------------------------------
-# Character builders
+# Rigged character builders
 # ---------------------------------------------------------------------------
+
+def create_eye(prefix, x, y, rx, ry, head, face_material, mats,
+               pupil_offset=(0.03, -0.02)):
+    pivot = make_empty(prefix + "_Pivot", (x, y, 0.0), head)
+    ellipse(prefix + "_White", 0.0, 0.0, rx, ry, mats["white"],
+            pivot, radius=0.013)
+    pupil = ellipse(prefix + "_Pupil", pupil_offset[0], pupil_offset[1],
+                    rx * 0.38, ry * 0.45, mats["ink"], pivot,
+                    radius=0.005, material=INK)
+    # Small chalk catchlight makes gaze direction easier to read.
+    ellipse(prefix + "_Catchlight", pupil_offset[0] - rx * 0.10,
+            pupil_offset[1] + ry * 0.12, rx * 0.075, ry * 0.07,
+            mats["white"], pivot, radius=0.002, material=WHITE)
+
+    lid = make_empty(prefix + "_UpperLid", (0.0, ry * 0.76, 0.04), pivot)
+    lid_points = [
+        (-rx * 0.98, 0.0), (-rx * 0.70, -ry * 0.48),
+        (0.0, -ry * 1.03), (rx * 0.70, -ry * 0.48),
+        (rx * 0.98, 0.0), (0.0, ry * 0.16),
+    ]
+    polygon(prefix + "_LidCover", lid_points, face_material,
+            lid, outline=False)
+    stroke(prefix + "_LidLine",
+           [(-rx * 0.90, -ry * 0.05, 0.055),
+            (-rx * 0.35, -ry * 0.52, 0.055),
+            (0.0, -ry * 0.90, 0.055),
+            (rx * 0.35, -ry * 0.52, 0.055),
+            (rx * 0.90, -ry * 0.05, 0.055)],
+           MID, 0.008, parent=lid, duplicate=False)
+    lid.scale = (1.0, 0.04, 1.0)
+    return pivot, pupil, lid
+
+
+def create_brow(prefix, x, y, width, head):
+    pivot = make_empty(prefix + "_Pivot", (x, y, 0.05), head)
+    stroke(prefix,
+           [(-width * 0.5, -0.015, 0.02), (0.0, 0.055, 0.02),
+            (width * 0.5, -0.005, 0.02)],
+           INK, 0.031, parent=pivot, duplicate=True, duplicate_radius=0.010)
+    return pivot
+
+
+def make_mouth_group(name, parent):
+    group = make_empty(name, (0.0, 0.0, 0.0), parent)
+    group.scale = (0.001, 0.001, 1.0)
+    return group
+
+
+def create_cow_mouths(head, mats):
+    anchor = make_empty("Cow_Mouth_Rig", (0.0, -0.43, 0.11), head)
+    mouths = {}
+
+    closed = make_mouth_group("Cow_Mouth_Closed_Rig", anchor)
+    stroke("Cow_Mouth_Closed",
+           [(-0.23, 0.00, 0.06), (0.0, -0.045, 0.06),
+            (0.23, 0.00, 0.06)],
+           INK, 0.025, parent=closed)
+    mouths["closed"] = closed
+
+    open_group = make_mouth_group("Cow_Mouth_Open_Rig", anchor)
+    ellipse("Cow_Mouth_Open", 0.0, -0.01, 0.16, 0.095,
+            mats["mid"], open_group, radius=0.016)
+    mouths["open"] = open_group
+
+    wide = make_mouth_group("Cow_Mouth_Wide_Rig", anchor)
+    ellipse("Cow_Mouth_Wide", 0.0, -0.02, 0.245, 0.165,
+            mats["mid"], wide, radius=0.018)
+    ellipse("Cow_Tongue", 0.0, -0.105, 0.10, 0.045,
+            mats["pale"], wide, radius=0.007)
+    mouths["wide"] = wide
+
+    smirk = make_mouth_group("Cow_Mouth_Smirk_Rig", anchor)
+    stroke("Cow_Mouth_Smirk",
+           [(-0.20, -0.035, 0.06), (0.02, -0.035, 0.06),
+            (0.24, 0.055, 0.06)],
+           INK, 0.027, parent=smirk)
+    mouths["smirk"] = smirk
+
+    smile = make_mouth_group("Cow_Mouth_Smile_Rig", anchor)
+    stroke("Cow_Mouth_Smile",
+           [(-0.24, 0.015, 0.06), (0.0, -0.075, 0.06),
+            (0.24, 0.015, 0.06)],
+           INK, 0.028, parent=smile)
+    mouths["smile"] = smile
+
+    closed.scale = (1.0, 1.0, 1.0)
+    return anchor, mouths
+
+
+def create_chicken_mouths(head, mats):
+    anchor = make_empty("Chicken_Beak_Rig", (0.0, -0.08, 0.12), head)
+
+    # Upper beak remains anchored; lower shapes articulate beneath it.
+    polygon("Chicken_Upper_Beak",
+            [(-0.22, 0.03), (0.22, 0.03), (0.0, -0.12)],
+            mats["pale"], anchor, outline_radius=0.021)
+
+    mouths = {}
+    closed = make_mouth_group("Chicken_Beak_Closed_Rig", anchor)
+    stroke("Chicken_Beak_Closed",
+           [(-0.18, -0.075, 0.065), (0.0, -0.135, 0.065),
+            (0.18, -0.075, 0.065)],
+           INK, 0.029, parent=closed)
+    mouths["closed"] = closed
+
+    open_group = make_mouth_group("Chicken_Beak_Open_Rig", anchor)
+    polygon("Chicken_Lower_Beak_Open",
+            [(-0.14, -0.07), (0.14, -0.07), (0.0, -0.225)],
+            mats["pale"], open_group, outline_radius=0.018)
+    polygon("Chicken_Beak_Shadow_Open",
+            [(-0.08, -0.085), (0.08, -0.085), (0.0, -0.17)],
+            mats["mid"], open_group, outline=False)
+    mouths["open"] = open_group
+
+    wide = make_mouth_group("Chicken_Beak_Wide_Rig", anchor)
+    polygon("Chicken_Lower_Beak_Wide",
+            [(-0.18, -0.07), (0.18, -0.07), (0.0, -0.34)],
+            mats["pale"], wide, outline_radius=0.020)
+    polygon("Chicken_Beak_Shadow_Wide",
+            [(-0.11, -0.09), (0.11, -0.09), (0.0, -0.265)],
+            mats["mid"], wide, outline=False)
+    mouths["wide"] = wide
+
+    smirk = make_mouth_group("Chicken_Beak_Smirk_Rig", anchor)
+    stroke("Chicken_Beak_Smirk",
+           [(-0.16, -0.08, 0.065), (0.02, -0.10, 0.065),
+            (0.20, -0.015, 0.065)],
+           INK, 0.029, parent=smirk)
+    mouths["smirk"] = smirk
+
+    smile = make_mouth_group("Chicken_Beak_Smile_Rig", anchor)
+    stroke("Chicken_Beak_Smile",
+           [(-0.18, -0.055, 0.065), (0.0, -0.15, 0.065),
+            (0.18, -0.055, 0.065)],
+           INK, 0.027, parent=smile)
+    mouths["smile"] = smile
+
+    closed.scale = (1.0, 1.0, 1.0)
+    return anchor, mouths
+
 
 def create_cow(mats):
-    root = make_empty("COW_ROOT", (-2.55, -0.12, 0.25))
-    body_root = make_empty("Cow_Body_Group", (0, 0, 0), root)
-    head_root = make_empty("Cow_Head_Group", (0.0, 0.92, 0.0), root)
+    root = make_empty("COW_ROOT", (-2.65, -0.12, 0.25))
+    body_root = make_empty("Cow_Body_Control", (0, 0, 0), root)
+    torso = make_empty("Cow_Torso_Deform", (0, 0, 0), body_root)
+    head = make_empty("Cow_Head_Control", (0.0, 0.92, 0.0), root)
 
-    # Body and legs.
     ellipse("Cow_Body", 0.0, -0.48, 0.88, 0.76, mats["pale"],
-            body_root, radius=0.025, hatch=True)
-    # Irregular body patches.
+            torso, radius=0.027, hatch=True)
     polygon("Cow_Patch_Left",
             [(-0.66, -0.22), (-0.52, 0.02), (-0.25, 0.05),
              (-0.16, -0.19), (-0.32, -0.48), (-0.58, -0.46)],
-            mats["mid"], body_root, outline=False)
+            mats["mid"], torso, outline=False)
     polygon("Cow_Patch_Right",
             [(0.22, -0.58), (0.38, -0.31), (0.68, -0.34),
              (0.76, -0.63), (0.57, -0.88), (0.31, -0.83)],
-            mats["mid"], body_root, outline=False)
+            mats["mid"], torso, outline=False)
+    # Loose construction curves keep the torso from looking like vector art.
+    stroke("Cow_Chest_Construction",
+           [(-0.55, -0.12, 0.055), (-0.18, -0.02, 0.055),
+            (0.28, -0.10, 0.055)],
+           LIGHT, 0.008, parent=torso, duplicate=False)
 
-    for x in (-0.48, 0.42):
-        leg = polygon("Cow_Leg",
-                      [(x - 0.15, -1.00), (x + 0.13, -1.00),
-                       (x + 0.15, -1.55), (x - 0.12, -1.55)],
-                      mats["pale"], body_root, outline=True, outline_radius=0.018)
-        stroke("Cow_Hoof", [(x - 0.15, -1.48, 0.05),
-                            (x + 0.16, -1.48, 0.05)],
-               INK, 0.025, parent=body_root)
+    legs = {}
+    for side, x in (("Left", -0.43), ("Right", 0.43)):
+        pivot = make_empty("Cow_" + side + "_Leg_Control", (x, -0.98, 0.02), body_root)
+        polygon("Cow_" + side + "_Leg",
+                [(-0.15, 0.02), (0.13, 0.02),
+                 (0.15, -0.55), (-0.12, -0.55)],
+                mats["pale"], pivot, outline=True, outline_radius=0.018)
+        stroke("Cow_" + side + "_Hoof",
+               [(-0.15, -0.48, 0.055), (0.16, -0.48, 0.055)],
+               INK, 0.026, parent=pivot)
+        legs[side.lower()] = pivot
 
-    # Tail.
     stroke("Cow_Tail", [(0.77, -0.28, 0.04), (1.05, -0.12, 0.04),
                         (1.20, -0.34, 0.04), (1.14, -0.48, 0.04)],
-           INK, 0.025, parent=body_root)
+           INK, 0.025, parent=torso)
     stroke("Cow_Tail_Tuft", [(1.10, -0.44, 0.05), (1.24, -0.55, 0.05),
                              (1.28, -0.40, 0.05)],
-           MID, 0.018, parent=body_root)
+           MID, 0.018, parent=torso)
 
-    # Head silhouette, ears and horns.
     ellipse("Cow_Head", 0.0, 0.12, 0.86, 0.78, mats["pale"],
-            head_root, radius=0.027)
+            head, radius=0.028)
     polygon("Cow_Left_Ear",
             [(-0.66, 0.48), (-1.16, 0.72), (-1.02, 0.28),
              (-0.66, 0.20)],
-            mats["pale"], head_root, outline_radius=0.022)
+            mats["pale"], head, outline_radius=0.022)
     polygon("Cow_Right_Ear",
             [(0.66, 0.48), (1.16, 0.72), (1.02, 0.28),
              (0.66, 0.20)],
-            mats["pale"], head_root, outline_radius=0.022)
+            mats["pale"], head, outline_radius=0.022)
     polygon("Cow_Left_Horn",
             [(-0.48, 0.72), (-0.58, 1.12), (-0.30, 0.91)],
-            mats["pale"], head_root, outline_radius=0.022)
+            mats["pale"], head, outline_radius=0.022)
     polygon("Cow_Right_Horn",
             [(0.48, 0.72), (0.58, 1.12), (0.30, 0.91)],
-            mats["pale"], head_root, outline_radius=0.022)
-
-    # Forehead patch.
+            mats["pale"], head, outline_radius=0.022)
     polygon("Cow_Forehead_Patch",
             [(-0.22, 0.75), (-0.08, 0.91), (0.22, 0.82),
              (0.33, 0.54), (0.10, 0.43), (-0.18, 0.51)],
-            mats["mid"], head_root, outline=False)
+            mats["mid"], head, outline=False)
 
-    # Eyes: white sockets, pupils, brows.
-    eye_groups = []
-    brow_groups = []
-    for x in (-0.34, 0.34):
-        ellipse("Cow_Eye_White", x, 0.28, 0.19, 0.23, mats["white"],
-                head_root, radius=0.014)
-        pupil = ellipse("Cow_Pupil", x + 0.035, 0.25, 0.075, 0.105,
-                        mats["ink"], head_root, radius=0.006,
-                        material=INK)
-        eye_groups.append(pupil)
-        brow = stroke("Cow_Eyebrow",
-                      [(x - 0.19, 0.57, 0.06), (x, 0.64, 0.06),
-                       (x + 0.19, 0.58, 0.06)],
-                      INK, 0.035, parent=head_root)
-        brow_groups.append(brow)
+    eye_data = []
+    for side, x in (("Left", -0.34), ("Right", 0.34)):
+        eye_data.append(create_eye(
+            "Cow_" + side + "_Eye", x, 0.28, 0.19, 0.23,
+            head, mats["pale"], mats,
+            pupil_offset=(0.035, -0.025),
+        ))
 
-    # Muzzle.
+    brows = {
+        "left": create_brow("Cow_Left_Eyebrow", -0.34, 0.59, 0.39, head),
+        "right": create_brow("Cow_Right_Eyebrow", 0.34, 0.59, 0.39, head),
+    }
+
     ellipse("Cow_Muzzle", 0.0, -0.28, 0.53, 0.34, mats["pale"],
-            head_root, radius=0.022)
+            head, radius=0.022)
     for x in (-0.22, 0.22):
         ellipse("Cow_Nostril", x, -0.20, 0.055, 0.075, mats["mid"],
-                head_root, radius=0.008)
+                head, radius=0.008)
+    stroke("Cow_Muzzle_Construction",
+           [(-0.34, -0.39, 0.055), (0.0, -0.46, 0.055),
+            (0.34, -0.39, 0.055)],
+           LIGHT, 0.007, parent=head, duplicate=False)
 
-    # Mouth variants.
-    mouth_closed = stroke("Cow_Mouth_Closed",
-                          [(-0.23, -0.48, 0.09), (0, -0.53, 0.09),
-                           (0.23, -0.48, 0.09)],
-                          INK, 0.025, parent=head_root)
-    mouth_open = ellipse("Cow_Mouth_Open", 0.0, -0.53, 0.19, 0.12,
-                         mats["mid"], head_root, radius=0.018)
-    mouth_open.scale = (0.01, 0.01, 1.0)
-    tongue = ellipse("Cow_Tongue", 0.0, -0.59, 0.09, 0.035,
-                     mats["pale"], head_root, radius=0.008)
-    tongue.scale = (0.01, 0.01, 1.0)
+    mouth_anchor, mouths = create_cow_mouths(head, mats)
 
-    # Animate mouth opening/closing during cow speaking intervals. The fill,
-    # outline and sketch ghost must all scale together; otherwise the static
-    # outline remains visible and the talking motion is almost invisible.
-    cow_open_parts = objects_named(
-        "Cow_Mouth_Open", "Cow_Mouth_Open_Outline", "Cow_Mouth_Open_Outline_ghost",
-        "Cow_Tongue", "Cow_Tongue_Outline", "Cow_Tongue_Outline_ghost"
-    )
-    cow_closed_parts = objects_named("Cow_Mouth_Closed", "Cow_Mouth_Closed_ghost")
-    for start, end in ((1, 28), (61, 88), (121, 148), (181, 188)):
-        keys = [(1, (0.01, 0.01, 1)), (start, (0.01, 0.01, 1)),
-                (start + 2, (1, 1, 1))]
-        for f in range(start + 4, end - 1, 4):
-            keys.extend([(f, (1, 1, 1)), (f + 2, (0.01, 0.01, 1))])
-        keys.extend([(end - 1, (0.01, 0.01, 1)), (FRAME_END, (0.01, 0.01, 1))])
-        animate_scale_many(cow_open_parts, keys)
-        animate_scale_many(cow_closed_parts, inverse_scale_keys(keys))
-
-    # Blinks.
-    for eye in eye_groups:
-        blink_keys = [(1, (1, 1, 1))]
-        for f in (24, 56, 83, 116, 145, 176, 207, 232):
-            blink_keys += [(f, (1, 1, 1)), (f + 1, (1, 0.08, 1)),
-                           (f + 2, (1, 1, 1))]
-        animate_scale(eye, blink_keys)
-
-    animate_rotation(head_root, [
-        (1, 0.0), (30, 0.02), (31, -0.03), (60, -0.03),
-        (61, 0.08), (90, 0.08), (121, -0.07), (150, -0.07),
-        (181, 0.0), (210, 0.0), (211, 0.04), (240, 0.0)
-    ])
-    animate_location(root, [
-        (1, (-2.55, -0.12, 0.25)),
-        (61, (-2.42, -0.08, 0.25)),
-        (91, (-2.55, -0.12, 0.25)),
-        (121, (-2.42, -0.10, 0.25)),
-        (151, (-2.55, -0.12, 0.25)),
-        (181, (-2.45, -0.08, 0.25)),
-        (211, (-2.55, -0.12, 0.25))
-    ])
-    animate_rotation(body_root, [(1, 0), (30, 0.015), (61, -0.02),
-                                 (90, 0), (121, 0.025), (150, 0),
-                                 (181, -0.015), (210, 0), (240, 0)])
-    return root, head_root, body_root
+    rig = {
+        "root": root,
+        "body": body_root,
+        "torso": torso,
+        "head": head,
+        "legs": legs,
+        "eyes": [item[0] for item in eye_data],
+        "pupils": [item[1] for item in eye_data],
+        "lids": [item[2] for item in eye_data],
+        "brows": brows,
+        "mouth_anchor": mouth_anchor,
+        "mouths": mouths,
+        "species": "cow",
+    }
+    register_many(root, body_root, torso, head, legs["left"], legs["right"],
+                  brows["left"], brows["right"], mouth_anchor,
+                  *rig["eyes"], *rig["pupils"])
+    return rig
 
 
 def create_chicken(mats):
-    root = make_empty("CHICKEN_ROOT", (2.55, -0.12, 0.35))
-    body_root = make_empty("Chicken_Body_Group", (0, 0, 0), root)
-    head_root = make_empty("Chicken_Head_Group", (0.0, 0.82, 0.0), root)
+    root = make_empty("CHICKEN_ROOT", (2.65, -0.12, 0.35))
+    body_root = make_empty("Chicken_Body_Control", (0, 0, 0), root)
+    torso = make_empty("Chicken_Torso_Deform", (0, 0, 0), body_root)
+    head = make_empty("Chicken_Head_Control", (0.0, 0.82, 0.0), root)
 
-    # Body and tail feathers.
     ellipse("Chicken_Body", 0.0, -0.43, 0.70, 0.91, mats["white"],
-            body_root, radius=0.026, hatch=True)
+            torso, radius=0.027, hatch=True)
     for i in range(3):
         y = -0.15 - i * 0.18
         stroke("Chicken_Tail_Feather_%d" % i,
                [(0.55, y, 0.04), (0.91, y + 0.13, 0.04),
                 (0.82, y - 0.08, 0.04)],
-               INK, 0.022, parent=body_root)
+               INK, 0.022, parent=torso)
+    stroke("Chicken_Body_Construction",
+           [(-0.43, -0.08, 0.055), (-0.05, -0.22, 0.055),
+            (0.39, -0.12, 0.055)],
+           LIGHT, 0.007, parent=torso, duplicate=False)
 
-    # Legs and feet.
-    for x in (-0.25, 0.27):
-        stroke("Chicken_Leg",
-               [(x, -1.20, 0.04), (x - 0.02, -1.55, 0.04)],
-               INK, 0.025, parent=body_root)
-        stroke("Chicken_Foot",
-               [(x - 0.18, -1.55, 0.04), (x + 0.18, -1.55, 0.04),
-                (x + 0.08, -1.62, 0.04)],
-               INK, 0.022, parent=body_root)
-
-    # Wings as independently animated groups.
-    left_wing = make_empty("Chicken_Left_Wing_Pivot", (-0.48, -0.38, 0.06), body_root)
+    wings = {}
+    left_wing = make_empty("Chicken_Left_Wing_Control", (-0.48, -0.38, 0.06), torso)
     polygon("Chicken_Left_Wing",
-            [(-0.02, 0.20), (-0.42, 0.14), (-0.54, -0.12),
-             (-0.30, -0.31), (0.00, -0.16)],
+            [(0.00, 0.18), (-0.20, 0.06), (-0.30, -0.23),
+             (-0.22, -0.52), (-0.07, -0.36), (0.02, -0.60),
+             (0.10, -0.20), (0.08, 0.04)],
             mats["pale"], left_wing, outline_radius=0.022, hatch=True)
-    right_wing = make_empty("Chicken_Right_Wing_Pivot", (0.48, -0.38, 0.06), body_root)
-    polygon("Chicken_Right_Wing",
-            [(0.02, 0.20), (0.42, 0.14), (0.54, -0.12),
-             (0.30, -0.31), (0.00, -0.16)],
-            mats["pale"], right_wing, outline_radius=0.022, hatch=True)
+    stroke("Chicken_Left_Wing_Line",
+           [(-0.04, 0.06, 0.055), (-0.15, -0.20, 0.055),
+            (-0.05, -0.39, 0.055)],
+           MID, 0.009, parent=left_wing, duplicate=False)
+    wings["left"] = left_wing
 
-    # Head and comb.
+    right_wing = make_empty("Chicken_Right_Wing_Control", (0.48, -0.38, 0.06), torso)
+    polygon("Chicken_Right_Wing",
+            [(0.00, 0.18), (0.20, 0.06), (0.30, -0.23),
+             (0.22, -0.52), (0.07, -0.36), (-0.02, -0.60),
+             (-0.10, -0.20), (-0.08, 0.04)],
+            mats["pale"], right_wing, outline_radius=0.022, hatch=True)
+    stroke("Chicken_Right_Wing_Line",
+           [(0.04, 0.06, 0.055), (0.15, -0.20, 0.055),
+            (0.05, -0.39, 0.055)],
+           MID, 0.009, parent=right_wing, duplicate=False)
+    wings["right"] = right_wing
+
+    legs = {}
+    for side, x in (("Left", -0.25), ("Right", 0.27)):
+        pivot = make_empty("Chicken_" + side + "_Leg_Control", (x, -1.18, 0.04), body_root)
+        stroke("Chicken_" + side + "_Leg",
+               [(0.0, 0.0, 0.04), (-0.02, -0.36, 0.04)],
+               INK, 0.025, parent=pivot)
+        stroke("Chicken_" + side + "_Foot",
+               [(-0.18, -0.36, 0.04), (0.18, -0.36, 0.04),
+                (0.08, -0.43, 0.04)],
+               INK, 0.022, parent=pivot)
+        legs[side.lower()] = pivot
+
     ellipse("Chicken_Head", 0.0, 0.12, 0.69, 0.65, mats["white"],
-            head_root, radius=0.026)
+            head, radius=0.027)
     polygon("Chicken_Comb",
             [(-0.30, 0.62), (-0.42, 0.94), (-0.18, 0.85),
              (0.00, 1.10), (0.15, 0.83), (0.37, 0.91),
              (0.29, 0.60)],
-            mats["pale"], head_root, outline_radius=0.024, hatch=True)
+            mats["pale"], head, outline_radius=0.024, hatch=True)
 
-    # Eyes and brows.
-    eye_groups = []
-    brows = []
-    for x in (-0.27, 0.27):
-        ellipse("Chicken_Eye_White", x, 0.22, 0.17, 0.21,
-                mats["white"], head_root, radius=0.012)
-        pupil = ellipse("Chicken_Pupil", x + 0.025, 0.20, 0.065, 0.09,
-                        mats["ink"], head_root, radius=0.006)
-        eye_groups.append(pupil)
-        brow = stroke("Chicken_Brow",
-                      [(x - 0.14, 0.49, 0.06), (x, 0.55, 0.06),
-                       (x + 0.14, 0.50, 0.06)],
-                      INK, 0.028, parent=head_root)
-        brows.append(brow)
+    eye_data = []
+    for side, x in (("Left", -0.27), ("Right", 0.27)):
+        eye_data.append(create_eye(
+            "Chicken_" + side + "_Eye", x, 0.22, 0.17, 0.21,
+            head, mats["white"], mats,
+            pupil_offset=(0.025, -0.018),
+        ))
 
-    # Beak: closed line and open triangular beak, both on XY plane.
-    beak_closed = stroke("Chicken_Beak_Closed",
-                         [(-0.20, -0.08, 0.12), (0.0, -0.22, 0.12),
-                          (0.20, -0.08, 0.12)],
-                         INK, 0.035, parent=head_root)
-    beak_open = polygon("Chicken_Beak_Open",
-                        [(-0.22, -0.06), (0.22, -0.06), (0.0, -0.34)],
-                        mats["pale"], head_root, outline_radius=0.022)
-    beak_open.scale = (0.01, 0.01, 1.0)
-    beak_inner = polygon("Chicken_Beak_Inner",
-                         [(-0.12, -0.12), (0.12, -0.12), (0.0, -0.27)],
-                         mats["mid"], head_root, outline=False)
-    beak_inner.scale = (0.01, 0.01, 1.0)
+    brows = {
+        "left": create_brow("Chicken_Left_Brow", -0.27, 0.50, 0.29, head),
+        "right": create_brow("Chicken_Right_Brow", 0.27, 0.50, 0.29, head),
+    }
 
-    chicken_open_parts = objects_named(
-        "Chicken_Beak_Open", "Chicken_Beak_Open_Outline", "Chicken_Beak_Open_Outline_ghost",
-        "Chicken_Beak_Inner"
-    )
-    chicken_closed_parts = objects_named("Chicken_Beak_Closed", "Chicken_Beak_Closed_ghost")
-    for start, end in ((31, 58), (91, 118), (151, 178), (189, 206)):
-        keys = [(1, (0.01, 0.01, 1)), (start, (0.01, 0.01, 1)),
-                (start + 2, (1, 1, 1))]
-        for f in range(start + 4, end - 1, 4):
-            keys.extend([(f, (1, 1, 1)), (f + 2, (0.01, 0.01, 1))])
-        keys.extend([(end - 1, (0.01, 0.01, 1)), (FRAME_END, (0.01, 0.01, 1))])
-        animate_scale_many(chicken_open_parts, keys)
-        animate_scale_many(chicken_closed_parts, inverse_scale_keys(keys))
+    mouth_anchor, mouths = create_chicken_mouths(head, mats)
 
-    for eye in eye_groups:
-        blink_keys = [(1, (1, 1, 1))]
-        for f in (18, 48, 77, 108, 138, 168, 198, 226):
-            blink_keys += [(f, (1, 1, 1)), (f + 1, (1, 0.08, 1)),
-                           (f + 2, (1, 1, 1))]
-        animate_scale(eye, blink_keys)
-
-    # Head/body attitude and wing flaps during the chicken's lines.
-    animate_rotation(head_root, [
-        (1, 0.0), (30, 0.0), (31, -0.08), (60, 0.08),
-        (61, 0.0), (90, 0.02), (91, -0.09), (120, 0.09),
-        (151, 0.10), (180, -0.03), (181, 0.0), (210, 0.0),
-        (211, -0.02), (240, 0.0)
-    ])
-    flap_keys = [(1, 0.0), (30, 0.0)]
-    for start in (31, 91, 151):
-        for f in range(start, start + 27, 4):
-            flap_keys.extend([(f, -0.42), (f + 2, 0.38)])
-    flap_keys += [(180, 0.0), (181, 0.0), (240, 0.0)]
-    animate_rotation(left_wing, flap_keys)
-    animate_rotation(right_wing, [(f, -v) for f, v in flap_keys])
-    animate_rotation(body_root, [(1, 0), (30, 0), (31, 0.025),
-                                  (60, -0.025), (91, 0.02),
-                                  (120, -0.02), (151, 0.035),
-                                  (180, 0), (240, 0)])
-    animate_location(root, [
-        (1, (2.55, -0.12, 0.35)),
-        (31, (2.48, -0.10, 0.35)),
-        (61, (2.55, -0.12, 0.35)),
-        (91, (2.48, -0.10, 0.35)),
-        (121, (2.55, -0.12, 0.35)),
-        (151, (2.45, -0.08, 0.35)),
-        (181, (2.55, -0.12, 0.35)),
-        (211, (2.55, -0.12, 0.35))
-    ])
-    return root, head_root, body_root, left_wing, right_wing
-
+    rig = {
+        "root": root,
+        "body": body_root,
+        "torso": torso,
+        "head": head,
+        "legs": legs,
+        "wings": wings,
+        "eyes": [item[0] for item in eye_data],
+        "pupils": [item[1] for item in eye_data],
+        "lids": [item[2] for item in eye_data],
+        "brows": brows,
+        "mouth_anchor": mouth_anchor,
+        "mouths": mouths,
+        "species": "chicken",
+    }
+    register_many(root, body_root, torso, head,
+                  legs["left"], legs["right"],
+                  wings["left"], wings["right"],
+                  brows["left"], brows["right"], mouth_anchor,
+                  *rig["eyes"], *rig["pupils"])
+    return rig
 
 # ---------------------------------------------------------------------------
-# Storyboard, captions, camera choreography
+# Facial animation and acting
 # ---------------------------------------------------------------------------
 
-SHOTS = [
-    (1, 30, "THE FARM ROAST BATTLE", "NARRATOR",
-     "Welcome to the farm's first-ever roast battle!"),
-    (31, 60, "CHICKEN STRIKES FIRST", "CHICKEN",
-     "Cow, your internet is slower than your chewing!"),
-    (61, 90, "COW FIRES BACK", "COW",
-     "At least I don't buffer crossing the road!"),
-    (91, 120, "CHICKEN DEFENDS", "CHICKEN",
-     "I produce breakfast! What's your contribution, a traffic jam?"),
-    (121, 150, "COW GETS CONFIDENT", "COW",
-     "You're so small, even your shadow needs a magnifying glass!"),
-    (151, 180, "CHICKEN'S COMEBACK", "CHICKEN",
-     "You're so big, Google Maps must zoom out to find your feet!"),
-    (181, 210, "UNEXPECTED TWIST", "COW",
-     "Okay, that was actually good."),
-    (211, 240, "THE WINNER", "NARRATOR",
-     "The farmer wins. Free entertainment!")
-]
+def set_mouth_shape(rig, frame, shape, amount=1.0):
+    if shape not in rig["mouths"]:
+        shape = "closed"
+    for name, group in rig["mouths"].items():
+        hide_show_key(group, frame, name == shape, amount)
+    for group in rig["mouths"].values():
+        set_interpolation(group)
 
 
-def caption_center(frame_start):
-    """Match the camera centre for each shot so captions remain screen-centred."""
-    if 31 <= frame_start <= 60:
-        return (2.15, 0.20)
-    if 61 <= frame_start <= 90:
-        return (-2.05, 0.20)
-    if 91 <= frame_start <= 120:
-        return (2.0, 0.20)
-    if 121 <= frame_start <= 150:
-        return (-2.0, 0.20)
-    if 151 <= frame_start <= 180:
-        return (2.0, 0.05)
-    if 181 <= frame_start <= 210:
-        return (0.0, 0.0)
-    return (0.0, 0.0)
+def choose_word_mouth(word_text):
+    clean = re.sub(r"[^A-Za-z]", "", word_text).lower()
+    if not clean:
+        return "open"
+    # Vowel-weighted deterministic variation: broad vowels and longer words get
+    # the wide shape, short consonant-heavy words use the smaller open shape.
+    broad = sum(clean.count(v) for v in "aou")
+    if len(clean) >= 5 and broad >= 2:
+        return "wide"
+    if "oo" in clean or "ow" in clean or "augh" in clean:
+        return "wide"
+    if len(clean) >= 7 and sum(ord(c) for c in clean) % 3 == 0:
+        return "wide"
+    return "open"
 
 
-def add_caption(frame_start, frame_end, title, speaker, line, mats):
-    # Text is in XY, Z in front of characters, facing the camera.
-    # Keep caption within lower third; title is small, dialogue larger.
-    center_x, center_y = caption_center(frame_start)
-    group = make_empty("Caption_%03d" % frame_start, (center_x, center_y - 0.18, 1.4))
-    title_obj = add_text("ShotTitle_%03d" % frame_start, title,
-                         (0, -1.98, 0), 0.13, mats["mid"], parent=group)
-    speaker_obj = add_text("Speaker_%03d" % frame_start, speaker,
-                           (0, -2.16, 0), 0.16, mats["ink"], parent=group)
-    dialogue_obj = add_text("Dialogue_%03d" % frame_start, line,
-                            (0, -2.48, 0), 0.22, mats["ink"], parent=group)
+def animate_word_mouth(rig, shot, final_shape="smirk"):
+    """Use edge-tts word boundaries as approximate syllable/acting events."""
+    words = shot.get("words", [])
+    speech_start = int(shot["speech_start_frame"])
+    speech_end = int(shot["speech_end_frame"])
+    hold_end = int(shot["end_frame"])
 
-    # Simple pop-in and hold. Visibility is keyed at shot boundaries.
-    for obj in (title_obj, speaker_obj, dialogue_obj):
-        obj.scale = (0.001, 0.001, 1)
-        obj.keyframe_insert(data_path="scale", frame=frame_start)
-        obj.scale = (1, 1, 1)
-        obj.keyframe_insert(data_path="scale", frame=min(frame_start + 2, frame_end))
-        if frame_end < FRAME_END:
-            obj.keyframe_insert(data_path="scale", frame=frame_end)
-            obj.scale = (0.001, 0.001, 1)
-            obj.keyframe_insert(data_path="scale", frame=frame_end + 1)
-        set_linear_interpolation(obj)
+    set_mouth_shape(rig, 1, "closed")
+    set_mouth_shape(rig, max(1, speech_start - 1), "closed")
+
+    if not words:
+        # Deterministic fallback for local smoke tests.
+        frame = speech_start
+        while frame < speech_end:
+            set_mouth_shape(rig, frame, "wide" if (frame // 3) % 2 else "open")
+            set_mouth_shape(rig, min(frame + 2, speech_end), "closed")
+            frame += 4
+    else:
+        for word in words:
+            ws = speech_start + int(math.floor(float(word.get("start", 0.0)) * FPS))
+            we = speech_start + int(math.ceil(float(word.get("end", 0.0)) * FPS))
+            ws = max(speech_start, min(ws, speech_end))
+            we = max(ws + 2, min(we, speech_end + 1))
+            shape = choose_word_mouth(word.get("text", ""))
+            amount = 1.0 if shape == "wide" else 0.82
+            set_mouth_shape(rig, ws, shape, amount)
+            # Longer words get a secondary vowel beat instead of a mechanical
+            # uniform open/close cycle.
+            if we - ws >= 4:
+                set_mouth_shape(rig, ws + 2, "open" if shape == "wide" else "wide", 0.9)
+            set_mouth_shape(rig, we, "closed")
+
+    set_mouth_shape(rig, speech_end + 1, final_shape)
+    set_mouth_shape(rig, max(speech_end + 2, hold_end - 1), final_shape)
+
+
+def set_gaze(rig, frame, x_offset, y_offset=0.0):
+    for pupil in rig["pupils"]:
+        pose_object(pupil, frame, loc_offset=(x_offset, y_offset, 0.0))
+
+
+def set_eye_scale(rig, frame, scale):
+    for eye in rig["eyes"]:
+        pose_object(eye, frame, scale=(scale, scale, 1.0))
+
+
+def set_brows(rig, frame, mode):
+    modes = {
+        "neutral": (0.0, 0.0, 0.0),
+        "angry": (-0.25, 0.25, -0.055),
+        "annoyed": (-0.16, 0.16, -0.035),
+        "surprised": (0.10, -0.10, 0.105),
+        "smug": (-0.08, 0.22, 0.025),
+        "sad": (0.20, -0.20, -0.025),
+    }
+    left_angle, right_angle, y_shift = modes.get(mode, modes["neutral"])
+    pose_object(rig["brows"]["left"], frame,
+                loc_offset=(0.0, y_shift, 0.0), rot_z=left_angle)
+    pose_object(rig["brows"]["right"], frame,
+                loc_offset=(0.0, y_shift, 0.0), rot_z=right_angle)
+
+
+def set_face(rig, frame, expression, gaze_x=None):
+    if expression == "annoyed":
+        set_brows(rig, frame, "annoyed")
+        set_eye_scale(rig, frame, 0.93)
+    elif expression == "angry":
+        set_brows(rig, frame, "angry")
+        set_eye_scale(rig, frame, 0.90)
+    elif expression == "surprised":
+        set_brows(rig, frame, "surprised")
+        set_eye_scale(rig, frame, 1.12)
+    elif expression == "smug":
+        set_brows(rig, frame, "smug")
+        set_eye_scale(rig, frame, 0.96)
+    elif expression == "happy":
+        set_brows(rig, frame, "neutral")
+        set_eye_scale(rig, frame, 1.0)
+    else:
+        set_brows(rig, frame, "neutral")
+        set_eye_scale(rig, frame, 1.0)
+    if gaze_x is not None:
+        set_gaze(rig, frame, gaze_x, -0.005)
+
+
+def key_neutral(rig, frame):
+    controls = [rig["root"], rig["body"], rig["torso"], rig["head"]]
+    controls.extend(rig.get("legs", {}).values())
+    controls.extend(rig.get("wings", {}).values())
+    for control in controls:
+        base_scale = BASES.get(control.name, ((0, 0, 0), (0, 0, 0), (1, 1, 1)))[2]
+        pose_object(control, frame, loc_offset=(0.0, 0.0, 0.0),
+                    rot_z=0.0, scale=base_scale)
+    set_face(rig, frame, "neutral")
+
+
+def animate_blinks(rig, offset):
+    # Eyelid covers descend over the eye rather than merely scaling pupils.
+    for lid_index, lid in enumerate(rig["lids"]):
+        keys = [(1, (1.0, 0.04, 1.0))]
+        blink_number = 0
+        frame = offset
+        while frame < FRAME_END - 4:
+            blink_offset = 1 if (lid_index == 1 and blink_number % 4 == 2) else 0
+            f = frame + blink_offset
+            keys.extend([
+                (f, (1.0, 0.04, 1.0)),
+                (f + 1, (1.0, 0.48, 1.0)),
+                (f + 2, (1.0, 1.02, 1.0)),
+                (f + 3, (1.0, 0.44, 1.0)),
+                (f + 4, (1.0, 0.04, 1.0)),
+            ])
+            blink_number += 1
+            frame += 39 + (blink_number % 3) * 5
+        keys.append((FRAME_END, (1.0, 0.04, 1.0)))
+        animate_scale(lid, keys)
+
+
+def animate_intro(cow, chicken, shot):
+    start = shot["start_frame"]
+    end = shot["end_frame"]
+    key_neutral(cow, start)
+    key_neutral(chicken, start)
+
+    # Cow is proud; chicken visibly evaluates the opponent.
+    set_face(cow, start + 2, "smug", gaze_x=0.035)
+    pose_object(cow["head"], start + 2, rot_z=0.055, loc_offset=(0.0, 0.03, 0.0))
+    pose_object(cow["torso"], start + 2, scale=(1.025, 0.985, 1.0))
+
+    set_face(chicken, start + 2, "annoyed", gaze_x=-0.035)
+    pose_object(chicken["head"], start + 2, rot_z=-0.07)
+    pose_object(chicken["wings"]["left"], start + 2, rot_z=-0.08)
+    pose_object(chicken["wings"]["right"], start + 2, rot_z=0.08)
+
+    # Small weight shifts keep even the establishing shot alive.
+    middle = (start + end) // 2
+    pose_object(cow["root"], middle, loc_offset=(0.035, 0.015, 0.0))
+    pose_object(chicken["root"], middle + 1, loc_offset=(-0.03, 0.01, 0.0))
+    pose_object(cow["root"], end, loc_offset=(0.0, 0.0, 0.0))
+    pose_object(chicken["root"], end, loc_offset=(0.0, 0.0, 0.0))
+
+
+def animate_chicken_speaker(chicken, cow, shot):
+    start = shot["start_frame"]
+    end = shot["end_frame"]
+    speech_start = shot["speech_start_frame"]
+    speech_end = shot["speech_end_frame"]
+
+    key_neutral(chicken, start)
+    key_neutral(cow, start)
+
+    # Anticipation: pull away and compress before thrusting toward the cow.
+    anticipate = max(start + 1, speech_start - 4)
+    pose_object(chicken["root"], anticipate, loc_offset=(0.09, -0.015, 0.0))
+    pose_object(chicken["head"], anticipate, rot_z=-0.13, loc_offset=(0.02, -0.025, 0.0))
+    pose_object(chicken["torso"], anticipate, scale=(1.055, 0.935, 1.0))
+    pose_object(chicken["wings"]["left"], anticipate, rot_z=0.20)
+    pose_object(chicken["wings"]["right"], anticipate, rot_z=-0.12)
+    set_face(chicken, anticipate, "annoyed", gaze_x=-0.055)
+
+    # Delivery: chest out, head forward, left wing points across the stage.
+    pose_object(chicken["root"], speech_start, loc_offset=(-0.15, 0.025, 0.0))
+    pose_object(chicken["head"], speech_start, rot_z=0.10, loc_offset=(-0.045, 0.045, 0.0))
+    pose_object(chicken["torso"], speech_start, scale=(0.945, 1.065, 1.0))
+    pose_object(chicken["wings"]["left"], speech_start, rot_z=-0.98)
+    pose_object(chicken["wings"]["right"], speech_start, rot_z=0.28)
+    set_face(chicken, speech_start, "angry", gaze_x=-0.065)
+
+    # Two broad accent beats inside the actual speech, spaced by its duration.
+    for index, fraction in enumerate((0.34, 0.68)):
+        frame = speech_start + int((speech_end - speech_start) * fraction)
+        direction = 1 if index % 2 == 0 else -1
+        pose_object(chicken["head"], frame,
+                    rot_z=0.12 * direction,
+                    loc_offset=(-0.05, 0.055 if index == 0 else 0.02, 0.0))
+        pose_object(chicken["torso"], frame,
+                    scale=(0.96, 1.045, 1.0) if index == 0 else (1.035, 0.96, 1.0))
+        pose_object(chicken["wings"]["left"], frame,
+                    rot_z=-0.72 if index == 0 else -1.12)
+        pose_object(chicken["wings"]["right"], frame,
+                    rot_z=0.18 if index == 0 else 0.38)
+
+    # Punchline and held smug pose. The hold is part of the joke.
+    punch = speech_end
+    pose_object(chicken["root"], punch, loc_offset=(-0.18, 0.045, 0.0))
+    pose_object(chicken["head"], punch, rot_z=0.16, loc_offset=(-0.06, 0.07, 0.0))
+    pose_object(chicken["torso"], punch, scale=(0.93, 1.085, 1.0))
+    pose_object(chicken["wings"]["left"], punch, rot_z=-1.18)
+    pose_object(chicken["wings"]["right"], punch, rot_z=0.42)
+    set_face(chicken, punch, "smug", gaze_x=-0.065)
+    pose_object(chicken["root"], end - 1, loc_offset=(-0.16, 0.035, 0.0))
+    pose_object(chicken["torso"], end - 1, scale=(0.96, 1.045, 1.0))
+    pose_object(chicken["head"], end, rot_z=0.09, loc_offset=(-0.035, 0.045, 0.0))
+
+    animate_cow_listening(cow, shot)
+
+
+def animate_cow_listening(cow, shot):
+    start = shot["start_frame"]
+    end = shot["end_frame"]
+    speech_start = shot["speech_start_frame"]
+    speech_end = shot["speech_end_frame"]
+
+    # Cow tracks the chicken, becomes annoyed, then physically recoils on the
+    # punchline instead of remaining a neutral spectator.
+    set_gaze(cow, speech_start, 0.060, -0.005)
+    set_face(cow, speech_start + 2, "annoyed", gaze_x=0.060)
+    pose_object(cow["head"], speech_start + 3, rot_z=-0.07,
+                loc_offset=(0.02, -0.015, 0.0))
+
+    reaction = max(speech_start + 3, speech_end - 1)
+    pose_object(cow["root"], reaction, loc_offset=(-0.10, 0.02, 0.0))
+    pose_object(cow["head"], reaction, rot_z=0.12,
+                loc_offset=(0.035, 0.045, 0.0))
+    pose_object(cow["torso"], reaction, scale=(1.035, 0.955, 1.0))
+    set_face(cow, reaction, "surprised", gaze_x=0.065)
+    set_face(cow, end - 2, "annoyed", gaze_x=0.055)
+    pose_object(cow["head"], end, rot_z=0.05, loc_offset=(0.015, 0.01, 0.0))
+
+
+def animate_cow_speaker(cow, chicken, shot):
+    start = shot["start_frame"]
+    end = shot["end_frame"]
+    speech_start = shot["speech_start_frame"]
+    speech_end = shot["speech_end_frame"]
+
+    key_neutral(cow, start)
+    key_neutral(chicken, start)
+
+    anticipate = max(start + 1, speech_start - 4)
+    pose_object(cow["root"], anticipate, loc_offset=(-0.08, -0.01, 0.0))
+    pose_object(cow["head"], anticipate, rot_z=-0.12,
+                loc_offset=(-0.015, -0.035, 0.0))
+    pose_object(cow["torso"], anticipate, scale=(1.045, 0.945, 1.0))
+    set_face(cow, anticipate, "annoyed", gaze_x=0.055)
+
+    # The cow leans into the response and uses a hoof stomp as a percussive
+    # accent rather than gesturing with a static body.
+    pose_object(cow["root"], speech_start, loc_offset=(0.14, 0.025, 0.0))
+    pose_object(cow["head"], speech_start, rot_z=0.095,
+                loc_offset=(0.045, 0.045, 0.0))
+    pose_object(cow["torso"], speech_start, scale=(0.955, 1.045, 1.0))
+    set_face(cow, speech_start, "angry", gaze_x=0.065)
+
+    middle = speech_start + max(2, (speech_end - speech_start) // 2)
+    pose_object(cow["legs"]["right"], middle - 1, rot_z=-0.25,
+                loc_offset=(0.0, 0.10, 0.0))
+    pose_object(cow["legs"]["right"], middle + 1, rot_z=0.08,
+                loc_offset=(0.0, -0.015, 0.0))
+    pose_object(cow["torso"], middle + 1, scale=(1.035, 0.955, 1.0))
+    pose_object(cow["head"], middle + 1, rot_z=-0.04,
+                loc_offset=(0.02, -0.02, 0.0))
+
+    punch = speech_end
+    pose_object(cow["root"], punch, loc_offset=(0.17, 0.035, 0.0))
+    pose_object(cow["head"], punch, rot_z=0.13,
+                loc_offset=(0.055, 0.06, 0.0))
+    pose_object(cow["torso"], punch, scale=(0.94, 1.065, 1.0))
+    set_face(cow, punch, "smug", gaze_x=0.065)
+    pose_object(cow["root"], end - 1, loc_offset=(0.14, 0.02, 0.0))
+    pose_object(cow["torso"], end - 1, scale=(0.97, 1.025, 1.0))
+    pose_object(cow["head"], end, rot_z=0.07, loc_offset=(0.03, 0.03, 0.0))
+
+    animate_chicken_listening(chicken, shot)
+
+
+def animate_chicken_listening(chicken, shot):
+    end = shot["end_frame"]
+    speech_start = shot["speech_start_frame"]
+    speech_end = shot["speech_end_frame"]
+
+    set_gaze(chicken, speech_start, -0.052, -0.004)
+    set_face(chicken, speech_start + 2, "annoyed", gaze_x=-0.052)
+    pose_object(chicken["head"], speech_start + 3, rot_z=0.06,
+                loc_offset=(-0.01, -0.01, 0.0))
+
+    reaction = max(speech_start + 3, speech_end - 1)
+    pose_object(chicken["root"], reaction, loc_offset=(0.11, 0.025, 0.0))
+    pose_object(chicken["head"], reaction, rot_z=-0.13,
+                loc_offset=(0.02, 0.04, 0.0))
+    pose_object(chicken["torso"], reaction, scale=(1.04, 0.94, 1.0))
+    pose_object(chicken["wings"]["left"], reaction, rot_z=-0.34)
+    pose_object(chicken["wings"]["right"], reaction, rot_z=0.34)
+    set_face(chicken, reaction, "surprised", gaze_x=-0.060)
+    set_face(chicken, end - 2, "annoyed", gaze_x=-0.052)
+    pose_object(chicken["head"], end, rot_z=-0.045, loc_offset=(0.0, 0.01, 0.0))
+
+
+def animate_laughing(rig, start, end, phase=0):
+    frame = start + phase
+    beat = 0
+    while frame <= end:
+        raised = beat % 2 == 0
+        pose_object(rig["root"], frame,
+                    loc_offset=(0.0, 0.055 if raised else 0.0, 0.0))
+        pose_object(rig["torso"], frame,
+                    scale=(1.035, 0.945, 1.0) if raised else (0.97, 1.025, 1.0))
+        pose_object(rig["head"], frame,
+                    rot_z=(0.08 if raised else -0.04) * (1 if rig["species"] == "cow" else -1),
+                    loc_offset=(0.0, 0.035 if raised else 0.0, 0.0))
+        set_mouth_shape(rig, frame, "wide" if raised else "open")
+        set_face(rig, frame, "happy")
+        frame += 4
+        beat += 1
+    set_mouth_shape(rig, end + 1, "smile")
+    pose_object(rig["root"], end + 1, loc_offset=(0.0, 0.0, 0.0))
+    pose_object(rig["torso"], end + 1, scale=(1.0, 1.0, 1.0))
+
+
+def animate_twist(cow, chicken, shot):
+    start = shot["start_frame"]
+    end = shot["end_frame"]
+    speech_start = shot["speech_start_frame"]
+    speech_end = shot["speech_end_frame"]
+
+    key_neutral(cow, start)
+    key_neutral(chicken, start)
+
+    # Cow begins offended, chicken remains dangerously pleased with itself.
+    set_face(cow, start + 1, "angry", gaze_x=0.065)
+    pose_object(cow["head"], start + 1, rot_z=-0.11)
+    set_face(chicken, start + 1, "smug", gaze_x=-0.055)
+    pose_object(chicken["wings"]["left"], start + 1, rot_z=-0.55)
+
+    # The compliment is a visible reconsideration, not just another line.
+    set_face(cow, speech_start - 1, "surprised", gaze_x=0.065)
+    pose_object(cow["head"], speech_start - 1, rot_z=0.10,
+                loc_offset=(0.025, 0.055, 0.0))
+    pose_object(cow["torso"], speech_start, scale=(0.96, 1.045, 1.0))
+    set_face(cow, speech_end, "happy", gaze_x=0.055)
+    pose_object(cow["head"], speech_end, rot_z=0.04,
+                loc_offset=(0.02, 0.035, 0.0))
+
+    # Chicken realizes the cow genuinely liked the joke.
+    set_face(chicken, speech_end + 1, "surprised", gaze_x=-0.045)
+    pose_object(chicken["head"], speech_end + 1, rot_z=-0.08,
+                loc_offset=(0.0, 0.04, 0.0))
+
+    laugh_start = min(end - 4, speech_end + 3)
+    animate_laughing(cow, laugh_start, end, phase=0)
+    animate_laughing(chicken, laugh_start, end, phase=2)
+
+
+def animate_ending(cow, chicken, shot):
+    start = shot["start_frame"]
+    end = shot["end_frame"]
+    key_neutral(cow, start)
+    key_neutral(chicken, start)
+    animate_laughing(cow, start + 1, end - 2, phase=0)
+    animate_laughing(chicken, start + 1, end - 2, phase=2)
+
+    # Shared final pose: adversaries, but now visibly in on the joke together.
+    set_face(cow, end - 1, "happy", gaze_x=0.025)
+    set_face(chicken, end - 1, "happy", gaze_x=-0.025)
+    set_mouth_shape(cow, end - 1, "smile")
+    set_mouth_shape(chicken, end - 1, "smile")
+    pose_object(cow["head"], end, rot_z=0.03)
+    pose_object(chicken["head"], end, rot_z=-0.03)
+
+
+def perform_episode(cow, chicken, shots):
+    for shot in shots:
+        speaker = shot["speaker"]
+        shot_id = shot["id"]
+
+        if shot_id == "intro":
+            animate_intro(cow, chicken, shot)
+        elif shot_id == "twist":
+            animate_twist(cow, chicken, shot)
+            animate_word_mouth(cow, shot, final_shape="smile")
+        elif shot_id == "ending":
+            animate_ending(cow, chicken, shot)
+        elif speaker == "CHICKEN":
+            animate_chicken_speaker(chicken, cow, shot)
+            animate_word_mouth(chicken, shot, final_shape="smirk")
+        elif speaker == "COW":
+            animate_cow_speaker(cow, chicken, shot)
+            animate_word_mouth(cow, shot, final_shape="smirk")
+
+# ---------------------------------------------------------------------------
+# Camera-relative captions, impact accents, and camera choreography
+# ---------------------------------------------------------------------------
+
+def normalize_caption_text(text):
+    text = " ".join(text.split())
+    return re.sub(r"\s+([,.!?;:])", r"\1", text)
+
+
+def caption_phrases(shot):
+    """Group edge-tts words into short readable caption beats."""
+    words = shot.get("words", [])
+    if not words:
+        tokens = shot["line"].split()
+        words = []
+        for index, token in enumerate(tokens):
+            words.append({
+                "text": token,
+                "start": index * 0.32,
+                "end": index * 0.32 + 0.25,
+            })
+
+    groups = []
+    current = []
+    for word in words:
+        current.append(word)
+        text = normalize_caption_text(" ".join(item["text"] for item in current))
+        terminal = bool(re.search(r"[.!?]['\"]?$", word["text"]))
+        if len(current) >= 5 or len(text) >= 34 or (terminal and len(current) >= 2):
+            groups.append(current)
+            current = []
+    if current:
+        groups.append(current)
+
+    speech_start = int(shot["speech_start_frame"])
+    speech_end = int(shot["speech_end_frame"])
+    result = []
+    previous_start = speech_start
+    for group in groups:
+        start = speech_start + int(math.floor(float(group[0].get("start", 0.0)) * FPS))
+        end = speech_start + int(math.ceil(float(group[-1].get("end", 0.0)) * FPS)) + 1
+        start = max(speech_start, previous_start, min(start, speech_end))
+        end = max(start + 1, min(end, speech_end + 2))
+        result.append({
+            "text": normalize_caption_text(" ".join(item["text"] for item in group)),
+            "start": start,
+            "end": end,
+        })
+        previous_start = start
+    return result
+
+
+def create_caption_overlay(cam):
+    # Parenting to the camera makes captions immune to world-space camera
+    # movement. Z places the overlay just in front of the drawing plane.
+    overlay = make_empty("Camera_Caption_Overlay", (0.0, 0.0, -18.52), cam)
+    register_base(overlay)
+    return overlay
+
+
+def add_caption(shot, overlay, mats):
+    start = int(shot["start_frame"])
+    end = int(shot["end_frame"])
+    group = make_empty("Caption_" + shot["id"], (0.0, 0.0, 0.0), overlay)
+
+    # Small scene label at the upper left, clear of the close-up head poses.
+    # Dialogue sits on an opaque rough-edged paper plaque, so crossing
+    # character/ground lines never reduce readability.
+    title = add_text("ShotTitle_" + shot["id"], shot["title"],
+                     (-2.88, 2.72, 0.05), 0.165, mats["mid"],
+                     align='LEFT', parent=group)
+    reveal_object(title, start, end)
+
+    phrases = caption_phrases(shot)
+    longest = max((len(item["text"]) for item in phrases), default=18)
+    half_width = min(3.05, max(1.55, 0.052 * longest + 0.58))
+    plate = make_empty("Caption_Plate_" + shot["id"], (0.0, -2.43, 0.015), group)
+    polygon("Caption_Plate_Fill_" + shot["id"],
+            [(-half_width, -0.48), (half_width, -0.48),
+             (half_width, 0.48), (-half_width, 0.48)],
+            mats["paper"], plate, outline=True,
+            outline_material=MID, outline_radius=0.011)
+    reveal_object(plate, start, end)
+
+    speaker = add_text("Speaker_" + shot["id"], shot["speaker"],
+                       (0.0, -2.20, 0.06), 0.198, mats["mid"], parent=group)
+    reveal_object(speaker, start, end)
+
+    for index, phrase in enumerate(phrases):
+        text = add_text("Dialogue_%s_%02d" % (shot["id"], index),
+                        phrase["text"], (0.0, -2.61, 0.07),
+                        0.295, mats["ink"], parent=group)
+        if index + 1 < len(phrases):
+            visible_end = max(phrase["end"], phrases[index + 1]["start"] - 1)
+        else:
+            # Hold the final phrase through the reaction pause.
+            visible_end = end
+        reveal_object(text, phrase["start"], min(visible_end, end))
     return group
 
 
-def setup_camera_animation(cam):
-    # Ortho scale is the horizontal view width in landscape framing.
-    # A 12-unit width gives a 6.75-unit visible height at 16:9.
-    camera_keys = [
-        (1, (0.0, 0.0, 20.0), 12.0),
-        (30, (0.0, 0.0, 20.0), 12.0),
-        (31, (2.15, 0.20, 20.0), 10.2),
-        (60, (2.15, 0.20, 20.0), 10.2),
-        (61, (-2.05, 0.20, 20.0), 10.2),
-        (90, (-2.05, 0.20, 20.0), 10.2),
-        (91, (2.0, 0.20, 20.0), 10.2),
-        (120, (2.0, 0.20, 20.0), 10.2),
-        (121, (-2.0, 0.20, 20.0), 10.2),
-        (150, (-2.0, 0.20, 20.0), 10.2),
-        (151, (2.0, 0.05, 20.0), 10.2),
-        (180, (2.0, 0.05, 20.0), 10.2),
-        (181, (0.0, 0.0, 20.0), 11.0),
-        (210, (0.0, 0.0, 20.0), 11.0),
-        (211, (0.0, 0.0, 20.0), 12.0),
-        (240, (0.0, 0.0, 20.0), 12.0)
-    ]
-    for frame, loc, scale in camera_keys:
-        cam.location = loc
+def add_title_card(overlay, mats):
+    title = add_text("Opening_Title", "COW  VS  CHICKEN",
+                     (0.0, 2.15, 0.12), 0.42, mats["ink"], parent=overlay)
+    subtitle = add_text("Opening_Subtitle", "A VERY SERIOUS FARM DEBATE",
+                        (0.0, 1.79, 0.12), 0.17, mats["mid"], parent=overlay)
+    for obj in (title, subtitle):
+        hide_show_key(obj, 1, True)
+        key_scale(obj, 15, (1.0, 1.0, 1.0))
+        key_scale(obj, 18, (0.001, 0.001, 1.0))
+        set_interpolation(obj)
+
+
+def add_impact_marks(shot, mats):
+    if shot["speaker"] == "NARRATOR":
+        return
+    x = 2.65 if shot["speaker"] == "CHICKEN" else -2.65
+    pivot = make_empty("Impact_" + shot["id"], (x, 1.62, 1.05))
+    for index, angle in enumerate((-0.75, -0.25, 0.28, 0.78)):
+        length = 0.22 + 0.04 * (index % 2)
+        dx = math.sin(angle) * length
+        dy = math.cos(angle) * length
+        stroke("Impact_Line_%s_%d" % (shot["id"], index),
+               [(dx * 0.35, dy * 0.35, 0.0), (dx, dy, 0.0)],
+               MID, 0.014, parent=pivot, duplicate=False)
+    punch = int(shot["speech_end_frame"])
+    reveal_object(pivot, punch, min(punch + 4, int(shot["end_frame"])))
+
+
+def composition_for_shot(shot):
+    if shot["speaker"] == "CHICKEN":
+        return (2.65, 0.0, 8.0)
+    if shot["speaker"] == "COW":
+        return (-2.65, 0.0, 8.0)
+    return (0.0, 0.05, 12.0)
+
+
+def add_camera_key(keys, frame, x, y, scale):
+    frame = int(frame)
+    item = (frame, x, y, scale)
+    if keys and keys[-1][0] == frame:
+        keys[-1] = item
+    else:
+        keys.append(item)
+
+
+def setup_camera_animation(cam, overlay, shots):
+    keys = []
+    for shot in shots:
+        start = int(shot["start_frame"])
+        end = int(shot["end_frame"])
+        speech_start = int(shot["speech_start_frame"])
+        speech_end = int(shot["speech_end_frame"])
+        x, y, close_scale = composition_for_shot(shot)
+
+        if shot["speaker"] in ("COW", "CHICKEN"):
+            # Start slightly wider, then make a controlled four-to-eight-frame
+            # push into the punchline. No listener is left half-cropped.
+            start_scale = close_scale + 0.45
+            middle_scale = close_scale + 0.16
+            punch_scale = close_scale - 0.12
+            mid_frame = min(speech_start + 4, max(start + 1, speech_end - 3))
+            push_frame = max(mid_frame + 1, speech_end - 4)
+            add_camera_key(keys, start, x, y, start_scale)
+            add_camera_key(keys, mid_frame, x, y, middle_scale)
+            add_camera_key(keys, push_frame, x, y, punch_scale)
+            add_camera_key(keys, end, x, y, punch_scale)
+
+            if shot["id"] == "twist" and speech_end + 1 < end:
+                # Once the cow concedes, cut back to the shared reaction.
+                wx, wy, wide = composition_for_shot({"speaker": "NARRATOR"})
+                add_camera_key(keys, speech_end + 1, wx, wy, wide - 0.3)
+                add_camera_key(keys, end, wx, wy, wide)
+        else:
+            wx, wy, wide = composition_for_shot(shot)
+            if shot["id"] == "ending":
+                add_camera_key(keys, start, wx, wy, wide - 0.55)
+                add_camera_key(keys, end, wx, wy, wide)
+            else:
+                add_camera_key(keys, start, wx, wy, wide)
+                add_camera_key(keys, end, wx, wy, wide)
+
+    keys.sort(key=lambda item: item[0])
+    if not keys or keys[0][0] != 1:
+        keys.insert(0, (1, 0.0, 0.05, 12.0))
+
+    for frame, x, y, ortho in keys:
+        cam.location = (x, y, 20.0)
         cam.keyframe_insert(data_path="location", frame=frame)
-        cam.data.ortho_scale = scale
+        cam.data.ortho_scale = ortho
         cam.data.keyframe_insert(data_path="ortho_scale", frame=frame)
-    set_linear_interpolation(cam)
-    set_linear_interpolation(cam.data)
+        ratio = ortho / 12.0
+        overlay.scale = (ratio, ratio, 1.0)
+        overlay.keyframe_insert(data_path="scale", frame=frame)
+
+    set_interpolation(cam, 'LINEAR')
+    set_interpolation(cam.data, 'LINEAR')
+    set_interpolation(overlay, 'LINEAR')
 
 
 def add_reaction_marks(mats):
-    # Comic emphasis lines around characters; fixed art, not particle effects.
-    for i, (cx, cy) in enumerate(((-3.65, 1.15), (3.55, 1.25),
-                                  (-3.6, -0.1), (3.6, -0.05))):
+    for i, (cx, cy) in enumerate(((-3.75, 1.18), (3.75, 1.25),
+                                  (-3.72, -0.10), (3.72, -0.04))):
         for j in range(3):
             x = cx + (j - 1) * 0.12
             stroke("Reaction_Spark_%d_%d" % (i, j),
                    [(x, cy, 0.12), (x + 0.07, cy + 0.20, 0.12)],
-                   MID, 0.012, duplicate=False)
-
-
-def add_title_card(mats):
-    title = add_text("Opening_Title", "COW  VS  CHICKEN",
-                     (0, 2.75, 1.0), 0.43, mats["ink"])
-    subtitle = add_text("Opening_Subtitle", "A VERY SERIOUS FARM DEBATE",
-                        (0, 2.38, 1.0), 0.17, mats["mid"])
-    # Small opening title appears briefly, then shrinks away.
-    for obj in (title, subtitle):
-        obj.scale = (1, 1, 1)
-        obj.keyframe_insert(data_path="scale", frame=1)
-        obj.keyframe_insert(data_path="scale", frame=18)
-        obj.scale = (0.001, 0.001, 1)
-        obj.keyframe_insert(data_path="scale", frame=21)
-        set_linear_interpolation(obj)
-
+                   LIGHT, 0.010, duplicate=False)
 
 # ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
 
 def main():
+    global FRAME_END, FPS
+
     random.seed(SEED)
+    timeline = load_timeline()
+    FPS = int(timeline.get("fps", FPS))
+    FRAME_END = int(timeline.get("frame_end", FRAME_END))
+
     clear_scene()
     scene, cam, mats = setup_scene()
 
-    cow_root, cow_head, cow_body = create_cow(mats)
-    chicken_root, chicken_head, chicken_body, left_wing, right_wing = create_chicken(mats)
+    cow = create_cow(mats)
+    chicken = create_chicken(mats)
+
+    animate_blinks(cow, 9)
+    animate_blinks(chicken, 15)
+    perform_episode(cow, chicken, timeline["shots"])
+
+    overlay = create_caption_overlay(cam)
+    add_title_card(overlay, mats)
+    for shot in timeline["shots"]:
+        add_caption(shot, overlay, mats)
+        add_impact_marks(shot, mats)
 
     add_reaction_marks(mats)
-    add_title_card(mats)
+    setup_camera_animation(cam, overlay, timeline["shots"])
 
-    for shot in SHOTS:
-        add_caption(*shot[:2], *shot[2:], mats)
-
-    setup_camera_animation(cam)
-
-    # Scene metadata and render-safe defaults.
     scene.render.filepath = "/tmp/frames/frame_"
     scene.render.image_settings.file_format = 'PNG'
     scene.render.image_settings.color_mode = 'RGB'
@@ -846,30 +1475,18 @@ def main():
     scene.render.fps = FPS
     scene.frame_start = FRAME_START
     scene.frame_end = FRAME_END
-    # Eevee Next is the engine in Blender 4.2+; Blender 4.0/4.1
-    # still exposes the legacy Eevee engine identifier.
-    try:
-        scene.render.engine = 'BLENDER_EEVEE_NEXT'
-    except (TypeError, ValueError):
-        scene.render.engine = 'BLENDER_EEVEE'
-
-    # Property names are stable across the relevant Eevee versions, but
-    # guard access so minor API changes do not prevent scene generation.
-    if hasattr(scene, "eevee") and hasattr(scene.eevee, "taa_render_samples"):
-        scene.eevee.taa_render_samples = 16
-
-    # Set an informative timeline and frame.
-    scene.frame_set(1)
-    scene.render.use_compositing = False
-    scene.render.use_sequencer = False
-
-    # Ensure the active camera is selected for background render.
     scene.camera = cam
+    scene.frame_set(1)
+    scene["production_version"] = "cow-vs-chicken-v2-character-acting"
+    scene["audio_timeline_source"] = "fallback" if timeline.get("fallback") else "edge-tts"
 
-    # Save exactly where the GitHub Actions workflow expects it.
     bpy.ops.wm.save_as_mainfile(filepath=OUTPUT_BLEND)
     print("Created Cow vs Chicken scene:", OUTPUT_BLEND)
-    print("Frames:", FRAME_START, "-", FRAME_END, "at", FPS, "FPS")
+    print("Frames: 1 - {} at {} FPS ({:.2f}s)".format(
+        FRAME_END, FPS, FRAME_END / FPS
+    ))
+    print("Timeline source:", "fallback" if timeline.get("fallback") else "edge-tts")
+    print("Objects:", len(bpy.data.objects))
 
 
 if __name__ == "__main__":
