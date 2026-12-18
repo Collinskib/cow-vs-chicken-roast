@@ -75,13 +75,26 @@ def key_value(obj, data_path, frame, value, index=None):
 
 
 def make_material(name, color, roughness=1.0):
+    """Flat, lighting-independent material for the pencil-on-paper look."""
     mat = bpy.data.materials.new(name)
     mat.diffuse_color = color
     mat.use_nodes = True
-    bsdf = mat.node_tree.nodes.get("Principled BSDF")
-    if bsdf:
+    nodes = mat.node_tree.nodes
+    links = mat.node_tree.links
+    nodes.clear()
+    output = nodes.new("ShaderNodeOutputMaterial")
+    try:
+        emission = nodes.new("ShaderNodeEmission")
+        emission.inputs["Color"].default_value = color
+        emission.inputs["Strength"].default_value = 1.0
+        links.new(emission.outputs[0], output.inputs[0])
+    except RuntimeError:
+        # Very new Blender versions may consolidate shader nodes differently.
+        bsdf = nodes.new("ShaderNodeBsdfPrincipled")
         bsdf.inputs["Base Color"].default_value = color
         bsdf.inputs["Roughness"].default_value = roughness
+        bsdf.inputs["Metallic"].default_value = 0.0
+        links.new(bsdf.outputs[0], output.inputs[0])
     return mat
 
 
@@ -157,9 +170,13 @@ def stroke(name, points, material=INK, radius=0.018, parent=None,
     return main
 
 
+_POLYGON_LAYER = 0
+
+
 def polygon(name, points, fill_material, parent=None, outline=True,
             outline_material=INK, outline_radius=0.022, hatch=False):
     """Flat filled polygon mesh in XY, with irregular pencil outline."""
+    global _POLYGON_LAYER
     verts = [(x, y, 0.0) for x, y in points]
     faces = [tuple(range(len(verts)))]
     mesh = bpy.data.meshes.new(name + "_Mesh")
@@ -168,6 +185,10 @@ def polygon(name, points, fill_material, parent=None, outline=True,
     mesh.update()
     obj = bpy.data.objects.new(name, mesh)
     bpy.context.collection.objects.link(obj)
+    # Tiny deterministic depth offsets prevent coplanar fills from z-fighting.
+    # Later shapes are slightly closer to the camera, matching drawing order.
+    _POLYGON_LAYER += 1
+    obj.location.z = min(_POLYGON_LAYER * 0.0005, 0.025)
     if parent:
         obj.parent = parent
 
@@ -235,6 +256,26 @@ def animate_scale(obj, keys):
         obj.scale = scale
         obj.keyframe_insert(data_path="scale", frame=frame)
     set_linear_interpolation(obj)
+
+
+def animate_scale_many(objects, keys):
+    for obj in objects:
+        if obj:
+            animate_scale(obj, keys)
+
+
+def objects_named(*names):
+    return [bpy.data.objects.get(name) for name in names]
+
+
+def inverse_scale_keys(keys):
+    inverted = []
+    for frame, scale in keys:
+        if scale[0] > 0.5:
+            inverted.append((frame, (0.01, 0.01, 1)))
+        else:
+            inverted.append((frame, (1, 1, 1)))
+    return inverted
 
 
 def animate_rotation(obj, keys, axis=2):
@@ -479,14 +520,22 @@ def create_cow(mats):
                      mats["pale"], head_root, radius=0.008)
     tongue.scale = (0.01, 0.01, 1.0)
 
-    # Animate mouth opening/closing during cow speaking intervals.
+    # Animate mouth opening/closing during cow speaking intervals. The fill,
+    # outline and sketch ghost must all scale together; otherwise the static
+    # outline remains visible and the talking motion is almost invisible.
+    cow_open_parts = objects_named(
+        "Cow_Mouth_Open", "Cow_Mouth_Open_Outline", "Cow_Mouth_Open_Outline_ghost",
+        "Cow_Tongue", "Cow_Tongue_Outline", "Cow_Tongue_Outline_ghost"
+    )
+    cow_closed_parts = objects_named("Cow_Mouth_Closed", "Cow_Mouth_Closed_ghost")
     for start, end in ((1, 28), (61, 88), (121, 148), (181, 188)):
-        keys = [(start, (0.01, 0.01, 1)), (start + 2, (1, 1, 1))]
+        keys = [(1, (0.01, 0.01, 1)), (start, (0.01, 0.01, 1)),
+                (start + 2, (1, 1, 1))]
         for f in range(start + 4, end - 1, 4):
             keys.extend([(f, (1, 1, 1)), (f + 2, (0.01, 0.01, 1))])
-        keys.extend([(end - 1, (0.01, 0.01, 1))])
-        animate_scale(mouth_open, keys)
-        animate_scale(tongue, keys)
+        keys.extend([(end - 1, (0.01, 0.01, 1)), (FRAME_END, (0.01, 0.01, 1))])
+        animate_scale_many(cow_open_parts, keys)
+        animate_scale_many(cow_closed_parts, inverse_scale_keys(keys))
 
     # Blinks.
     for eye in eye_groups:
@@ -591,13 +640,19 @@ def create_chicken(mats):
                          mats["mid"], head_root, outline=False)
     beak_inner.scale = (0.01, 0.01, 1.0)
 
+    chicken_open_parts = objects_named(
+        "Chicken_Beak_Open", "Chicken_Beak_Open_Outline", "Chicken_Beak_Open_Outline_ghost",
+        "Chicken_Beak_Inner"
+    )
+    chicken_closed_parts = objects_named("Chicken_Beak_Closed", "Chicken_Beak_Closed_ghost")
     for start, end in ((31, 58), (91, 118), (151, 178), (189, 206)):
-        keys = [(start, (0.01, 0.01, 1)), (start + 2, (1, 1, 1))]
+        keys = [(1, (0.01, 0.01, 1)), (start, (0.01, 0.01, 1)),
+                (start + 2, (1, 1, 1))]
         for f in range(start + 4, end - 1, 4):
             keys.extend([(f, (1, 1, 1)), (f + 2, (0.01, 0.01, 1))])
-        keys.append((end - 1, (0.01, 0.01, 1)))
-        animate_scale(beak_open, keys)
-        animate_scale(beak_inner, keys)
+        keys.extend([(end - 1, (0.01, 0.01, 1)), (FRAME_END, (0.01, 0.01, 1))])
+        animate_scale_many(chicken_open_parts, keys)
+        animate_scale_many(chicken_closed_parts, inverse_scale_keys(keys))
 
     for eye in eye_groups:
         blink_keys = [(1, (1, 1, 1))]
@@ -661,12 +716,30 @@ SHOTS = [
 ]
 
 
+def caption_center(frame_start):
+    """Match the camera centre for each shot so captions remain screen-centred."""
+    if 31 <= frame_start <= 60:
+        return (2.15, 0.20)
+    if 61 <= frame_start <= 90:
+        return (-2.05, 0.20)
+    if 91 <= frame_start <= 120:
+        return (2.0, 0.20)
+    if 121 <= frame_start <= 150:
+        return (-2.0, 0.20)
+    if 151 <= frame_start <= 180:
+        return (2.0, 0.05)
+    if 181 <= frame_start <= 210:
+        return (0.0, 0.0)
+    return (0.0, 0.0)
+
+
 def add_caption(frame_start, frame_end, title, speaker, line, mats):
     # Text is in XY, Z in front of characters, facing the camera.
     # Keep caption within lower third; title is small, dialogue larger.
-    group = make_empty("Caption_%03d" % frame_start, (0, 0, 1.4))
+    center_x, center_y = caption_center(frame_start)
+    group = make_empty("Caption_%03d" % frame_start, (center_x, center_y - 0.18, 1.4))
     title_obj = add_text("ShotTitle_%03d" % frame_start, title,
-                         (0, -1.88, 0), 0.16, mats["mid"], parent=group)
+                         (0, -1.98, 0), 0.13, mats["mid"], parent=group)
     speaker_obj = add_text("Speaker_%03d" % frame_start, speaker,
                            (0, -2.16, 0), 0.16, mats["ink"], parent=group)
     dialogue_obj = add_text("Dialogue_%03d" % frame_start, line,
