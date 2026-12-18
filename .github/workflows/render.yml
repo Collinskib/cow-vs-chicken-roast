@@ -24,7 +24,8 @@ jobs:
             ffmpeg wget xz-utils ca-certificates \
             libx11-6 libxi6 libxxf86vm1 \
             libxfixes3 libxrender1 libgl1 \
-            libxkbcommon0 libsm6
+            libxkbcommon0 libsm6 libegl1 libegl-mesa0 \
+            libgl1-mesa-dri libgles2
 
       - name: Download pinned Blender
         run: |
