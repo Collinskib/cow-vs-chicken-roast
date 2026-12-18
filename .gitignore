@@ -1,0 +1,7 @@
+*.blend
+*.mp4
+output/*
+!output/.gitkeep
+frames/
+__pycache__/
+*.pyc

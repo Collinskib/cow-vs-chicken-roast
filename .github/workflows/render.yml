@@ -1,0 +1,88 @@
+name: Render Cow vs Chicken
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  render:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            ffmpeg wget xz-utils ca-certificates \
+            libx11-6 libxi6 libxxf86vm1 \
+            libxfixes3 libxrender1 libgl1 \
+            libxkbcommon0 libsm6
+
+      - name: Download pinned Blender
+        run: |
+          wget -q https://download.blender.org/release/Blender4.0/blender-4.0.2-linux-x64.tar.xz
+          echo '5583a5588736da8858c522ef17fff5d73be59c47a6fe91ad29c6f3263e22086a  blender-4.0.2-linux-x64.tar.xz' > blender.sha256
+          sha256sum -c blender.sha256
+          tar -xf blender-4.0.2-linux-x64.tar.xz
+          ./blender-4.0.2-linux-x64/blender --version
+
+      - name: Generate procedural Blender scene
+        run: |
+          mkdir -p /tmp/frames output
+          ./blender-4.0.2-linux-x64/blender --background --factory-startup \
+            --python blender/create_animation.py
+          test -s /tmp/cow_chicken.blend
+
+      - name: Render animation frames
+        run: |
+          ./blender-4.0.2-linux-x64/blender --background \
+            /tmp/cow_chicken.blend \
+            --render-output /tmp/frames/frame_ \
+            --render-format PNG \
+            --threads 2 \
+            --render-anim
+          test -s /tmp/frames/frame_0001.png
+          test -s /tmp/frames/frame_0240.png
+
+      - name: Encode MP4
+        run: |
+          ffmpeg -y \
+            -framerate 12 \
+            -i /tmp/frames/frame_%04d.png \
+            -vf "fps=24,format=yuv420p" \
+            -c:v libx264 \
+            -preset veryfast \
+            -crf 23 \
+            -movflags +faststart \
+            -metadata title="Cow vs Chicken Roast Battle" \
+            output/cow-vs-chicken.mp4
+
+      - name: Verify video
+        run: |
+          test -s output/cow-vs-chicken.mp4
+          ffprobe -v error \
+            -show_entries format=duration,size \
+            -of default=noprint_wrappers=1 \
+            output/cow-vs-chicken.mp4
+
+      - name: Create preview thumbnail
+        run: |
+          ffmpeg -y -i output/cow-vs-chicken.mp4 -vf "select=eq(n\,0)" -frames:v 1 output/preview.png
+
+      - name: Upload finished animation
+        uses: actions/upload-artifact@v4
+        with:
+          name: cow-vs-chicken-animation
+          path: |
+            output/cow-vs-chicken.mp4
+            output/preview.png
+          if-no-files-found: error
+          retention-days: 14
